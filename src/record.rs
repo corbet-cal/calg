@@ -116,6 +116,7 @@ pub struct ConnRow {
     pub key: Option<String>,
     pub last_run_at: Option<SystemTime>,
     pub last_ok: Option<bool>,
+    pub last_error: Option<String>,
 }
 
 impl ConnRow {
@@ -185,7 +186,7 @@ const PAIR_SELECT: &str = "SELECT p.id, p.person, p.connection, p.ours, c.url AS
      p.state, p.why, p.reason, p.has_base FROM pair p JOIN calendar c ON c.id = p.ours";
 
 const CONN_SELECT: &str = "SELECT id, person, provider, login, state, state_at, state_by, reason, credential, url, key, \
-     last_run_at, last_ok FROM connection";
+     last_run_at, last_ok, last_error FROM connection";
 
 fn credential_text(c: &External) -> String {
     format!("{}:{}:{}", c.system, c.kind, c.value)
@@ -216,6 +217,7 @@ fn conn_row(r: &Row) -> Res<ConnRow> {
         key: r.get("key"),
         last_run_at: r.get("last_run_at"),
         last_ok: r.get("last_ok"),
+        last_error: r.get("last_error"),
     })
 }
 
@@ -369,6 +371,18 @@ impl Record {
         Ok(id.0.into())
     }
 
+    /// A person whose id is already known (the member's id in the directory).
+    pub async fn person_as(&self, id: &PersonId, name: &str) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "INSERT INTO person (id, name) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+            &[&pid(*id), &name],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn person_name(&self, id: &PersonId) -> Res<Option<String>> {
         let c = self.client().await?;
         let row = c
@@ -448,8 +462,21 @@ impl Record {
         kind: &str,
         created: bool,
     ) -> Res<CalRow> {
+        self.add_our_calendar_as(CalendarId::mint()?, person, name, url, kind, created)
+            .await
+    }
+
+    /// The same, with an id that is already known (the central calendar's id for the same calendar).
+    pub async fn add_our_calendar_as(
+        &self,
+        id: CalendarId,
+        person: &PersonId,
+        name: &str,
+        url: &str,
+        kind: &str,
+        created: bool,
+    ) -> Res<CalRow> {
         let c = self.client().await?;
-        let id = CalendarId::mint()?;
         let row = c
             .query_one(
                 "INSERT INTO calendar (id, person, side, url, name, kind, created) VALUES ($1, $2, 'ours', $3, $4, $5, $6) \
@@ -671,11 +698,13 @@ impl Record {
         Ok(())
     }
 
-    pub async fn set_connection_run(&self, id: &ConnectionId, ok: bool) -> Res<()> {
+    /// A run ended: `error` is why it failed (none when it did not).
+    pub async fn set_connection_run(&self, id: &ConnectionId, error: Option<&str>) -> Res<()> {
         let c = self.client().await?;
         c.execute(
-            "UPDATE connection SET last_run_at = now(), last_ok = $2 WHERE id = $1",
-            &[&pid(*id), &ok],
+            "UPDATE connection SET last_run_at = CASE WHEN $2::text IS NULL THEN now() ELSE last_run_at END, \
+             last_ok = ($2::text IS NULL), last_error = $2 WHERE id = $1",
+            &[&pid(*id), &error],
         )
         .await
         .map_err(db_err)?;

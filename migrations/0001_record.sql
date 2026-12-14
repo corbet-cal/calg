@@ -28,6 +28,8 @@ CREATE TABLE connection (
     key        text,
     last_run_at timestamptz,
     last_ok     boolean,
+    -- why the last run failed (never a secret)
+    last_error  text,
     UNIQUE (person, provider, login)
 );
 
@@ -69,27 +71,31 @@ CREATE TABLE pair (
     UNIQUE (theirs)
 );
 
+-- The traffic (S6). Rows come from engine operations only. `seq` orders the rows and drives the replay of the
+-- stream; a row that changes later (a failing item, a state row) keeps its id and gets a new `updated_at`.
 CREATE TABLE activity (
     id         uuid PRIMARY KEY,
     seq        bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
     at         timestamptz NOT NULL,
+    updated_at timestamptz NOT NULL,
     person     uuid NOT NULL REFERENCES person (id),
     connection uuid NOT NULL REFERENCES connection (id),
-    pair       uuid NOT NULL REFERENCES pair (id),
-    run        uuid NOT NULL,
-    uid        text NOT NULL,
-    flow       text NOT NULL CHECK (flow IN ('in', 'out')),
-    op         text NOT NULL CHECK (op IN ('add', 'change', 'remove', 'conflict', 'error')),
+    pair       uuid REFERENCES pair (id),
+    run        uuid,
+    uid        text NOT NULL DEFAULT '',
+    flow       text CHECK (flow IN ('in', 'out')),
+    -- 'summary' (the counts of a run) and 'state' (a connection or pair changed) are for the page only
+    op         text NOT NULL CHECK (op IN ('add', 'change', 'remove', 'conflict', 'error', 'summary', 'state')),
     title      text NOT NULL,
+    -- the reason of a failure, or the text of the losing copy of a conflict
     detail     text NOT NULL DEFAULT '',
-    -- 'item', 'summary' (counts of a run), 'held', 'stopped', 'declared'
-    kind       text NOT NULL DEFAULT 'item',
+    ok         boolean NOT NULL DEFAULT true,
+    from_name  text,
+    to_name    text,
+    -- the counts of a summary row: {"add":n,"change":n,"remove":n}
+    counts     text,
     -- an item covered by a summary row: shown on demand only
-    hidden     boolean NOT NULL DEFAULT false,
-    -- an error row whose uid later went through
-    resolved   boolean NOT NULL DEFAULT false,
-    -- a conflict row keeps the text of the losing copy (never lose data)
-    lost       text
+    hidden     boolean NOT NULL DEFAULT false
 );
 CREATE INDEX activity_person_seq ON activity (person, seq);
 CREATE INDEX activity_pair_uid ON activity (pair, uid, seq);

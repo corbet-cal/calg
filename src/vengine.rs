@@ -479,7 +479,8 @@ impl VEngine {
                     flow,
                     Op::Conflict,
                     title(&win.data),
-                    format!("the other copy, \"{}\", lost", title(&lose.data)),
+                    // the contract: the losing copy's text, so nothing is lost silently
+                    lose.data.as_str().to_owned(),
                 ));
             }
             ItemOp::StatusOnly(_) => {}
