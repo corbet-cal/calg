@@ -353,7 +353,10 @@ components:
           items: { $ref: "#/components/schemas/Pair" }
         hold_rule:
           type: object
-          description: A pair is held when a run would remove more than this on our side.
+          description: |
+            A pair is held when a run would remove more events than `max_removals` on our side, or more than
+            `max_percent` of the calendar when the calendar holds at least 20 events (one removal in a small
+            calendar never holds a pair).
           required: [max_removals, max_percent]
           properties:
             max_removals: { type: integer, example: 10 }

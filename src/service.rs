@@ -251,6 +251,10 @@ enum Mode {
     Approved(Prev, Winner),
 }
 
+/// The percent half of the removal limit applies to a calendar that holds at least this many events: one removal
+/// in a calendar of five is not a mass removal.
+pub const PERCENT_FROM: usize = 20;
+
 struct RunGate {
     flag: Arc<AtomicBool>,
     limit: (u32, u32),
@@ -308,8 +312,9 @@ impl Gate for RunGate {
                 "this run would remove {removals} events from our calendar; the limit is {max}"
             ));
         }
+        // the percent half applies to a calendar that is big enough for a percent to mean something
         if let Some(size) = plan.our_items
-            && size > 0
+            && size >= PERCENT_FROM
             && u64::from(removals) * 100 > size as u64 * u64::from(percent)
         {
             return Decision::Hold(format!(

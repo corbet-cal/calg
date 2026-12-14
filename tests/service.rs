@@ -240,6 +240,71 @@ async fn the_removal_limit_counts_events_and_percent_and_a_stop_beats_a_held_pai
     assert_eq!(prev.pairs[0].inward.remove, 8);
 }
 
+fn removals(w: &W, n: usize) -> Vec<Planned> {
+    (0..n)
+        .map(|i| {
+            op(
+                w.pair,
+                &format!("r{i}"),
+                Flow::In,
+                Op::Remove,
+                &format!("R{i}"),
+            )
+        })
+        .collect()
+}
+
+/// The rule: more than 10 events, or more than 10 % of a calendar that holds at least 20 events. A single removal
+/// in a small calendar is not a mass removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_percent_half_of_the_limit_applies_from_twenty_events_on() {
+    let w = world("svc_limit_small", quiet()).await;
+    // (events in our calendar, removals): none of these holds the pair
+    for (i, (size, n)) in [(5, 1), (15, 3), (19, 5), (20, 2), (100, 10)]
+        .into_iter()
+        .enumerate()
+    {
+        w.engine.set_our_items(Some(size));
+        w.engine.seed(&w.conn, removals(&w, n));
+        let r = w
+            .svc
+            .run_now(&cx(&format!("s{i}")), &w.conn)
+            .await
+            .expect("run");
+        assert_eq!(r.rows.len(), n, "{n} of {size} passes");
+        assert_eq!(
+            w.rec.pair(&w.pair).await.expect("pair").state,
+            PairState::Live,
+            "{n} of {size} does not hold"
+        );
+    }
+    // 3 of 20 is 15 %: held, for the percent
+    w.engine.set_our_items(Some(20));
+    w.engine.seed(&w.conn, removals(&w, 3));
+    let r = w.svc.run_now(&cx("s9"), &w.conn).await.expect("run");
+    assert!(r.rows.is_empty());
+    let p = w.rec.pair(&w.pair).await.expect("pair");
+    assert_eq!(p.state, PairState::Held);
+    assert!(p.reason.unwrap_or_default().contains("3 of 20"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_than_ten_removals_hold_a_pair_in_any_calendar() {
+    let w = world("svc_limit_count", quiet()).await;
+    // 10 of 200 is 5 % and 10 events: passes; 11 is more than 10 events: held
+    w.engine.set_our_items(Some(200));
+    w.engine.seed(&w.conn, removals(&w, 10));
+    let r = w.svc.run_now(&cx("c1"), &w.conn).await.expect("run");
+    assert_eq!(r.rows.len(), 10);
+    w.engine.seed(&w.conn, removals(&w, 11));
+    let r = w.svc.run_now(&cx("c2"), &w.conn).await.expect("run");
+    assert!(r.rows.is_empty());
+    let p = w.rec.pair(&w.pair).await.expect("pair");
+    assert_eq!(p.state, PairState::Held);
+    let why = p.reason.unwrap_or_default();
+    assert!(why.contains("11") && why.contains("10"), "{why}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_run_needs_a_winner_and_a_stop_voids_the_previews() {
     let pg = pg::Pg::start();
