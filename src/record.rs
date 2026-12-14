@@ -1,0 +1,918 @@
+//! The record: PostgreSQL, plain SQL migrations run at start (D6), typed access for the service.
+//!
+//! Ids are the contract's UUID v7 ids; times are UTC `timestamptz`. The credential of a connection is a
+//! reference (`system:kind:value`), never the secret. Every database error becomes a [`Refusal`]:
+//! a unique violation is `conflict`, a foreign key violation `invalid`, anything else `unavailable` (the
+//! text of a database error carries no credential).
+
+use std::time::SystemTime;
+
+use call::convention::agent::Refusal;
+use call::convention::external::External;
+use call::convention::id::AnyId;
+use call::id::{CalendarId, ConnectionId, PairId, PersonId};
+use call::slots::g::{Connection, ConnectionState, Direction, Origin, Pair, PairState, Provider};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio_postgres::{
+    Row,
+    error::SqlState,
+    types::{FromSql, IsNull, ToSql, Type, to_sql_checked},
+};
+
+pub type Res<T> = Result<T, Refusal>;
+
+/// An id on the wire of the database (a `uuid` column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pid(pub AnyId);
+
+impl ToSql for Pid {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut tokio_postgres::types::private::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let hex: String = self.0.to_string().chars().filter(|c| *c != '-').collect();
+        for i in 0..16 {
+            out.extend_from_slice(&[u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?]);
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::UUID
+    }
+    to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for Pid {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() != 16 {
+            return Err("a uuid is 16 bytes".into());
+        }
+        let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let text = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        Ok(Pid(AnyId::parse(&text).map_err(|e| e.to_string())?))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::UUID
+    }
+}
+
+/// A plain id of one kind as a database parameter.
+pub fn pid<K>(id: call::convention::id::Id<K>) -> Pid {
+    Pid(id.any())
+}
+
+/// The lowercase word of a plain enum (`both`, `live`, `icloud`).
+pub fn word<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+/// The enum of a lowercase word.
+pub fn unword<T: DeserializeOwned>(s: &str) -> Res<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned()))
+        .map_err(|_| Refusal::unavailable(format!("the record holds an unknown word {s:?}")))
+}
+
+pub fn db_err(e: tokio_postgres::Error) -> Refusal {
+    match e.code() {
+        Some(c) if *c == SqlState::UNIQUE_VIOLATION => {
+            Refusal::conflict("that already exists (a unique rule of the record)")
+        }
+        Some(c) if *c == SqlState::FOREIGN_KEY_VIOLATION => {
+            Refusal::invalid("it names something the record does not hold")
+        }
+        _ => Refusal::unavailable(format!("the record: {e}")),
+    }
+}
+
+fn pool_err(e: impl std::fmt::Display) -> Refusal {
+    Refusal::unavailable(format!("the record: {e}"))
+}
+
+/// A connection row of the record.
+#[derive(Clone, Debug)]
+pub struct ConnRow {
+    pub id: ConnectionId,
+    pub person: PersonId,
+    pub provider: Provider,
+    pub login: String,
+    pub state: ConnectionState,
+    pub state_at: SystemTime,
+    pub state_by: String,
+    pub reason: Option<String>,
+    pub credential: Option<External>,
+    pub url: Option<String>,
+    pub key: Option<String>,
+    pub last_run_at: Option<SystemTime>,
+    pub last_ok: Option<bool>,
+}
+
+impl ConnRow {
+    pub fn contract(&self) -> Connection {
+        Connection {
+            id: self.id,
+            person: self.person,
+            provider: self.provider,
+            login: self.login.clone(),
+            state: self.state,
+            credential: self.credential.clone(),
+        }
+    }
+}
+
+/// A calendar row of the record.
+#[derive(Clone, Debug)]
+pub struct CalRow {
+    pub id: CalendarId,
+    pub person: PersonId,
+    pub side: String,
+    pub connection: Option<ConnectionId>,
+    pub url: String,
+    pub name: String,
+    pub kind: String,
+    pub created: bool,
+    pub seen: bool,
+}
+
+/// A pair row, with the names of both calendars.
+#[derive(Clone, Debug)]
+pub struct PairRow {
+    pub id: PairId,
+    pub person: PersonId,
+    pub connection: ConnectionId,
+    pub ours: CalendarId,
+    pub ours_url: String,
+    pub ours_name: String,
+    pub ours_created: bool,
+    pub theirs: External,
+    pub theirs_name: String,
+    pub direction: Direction,
+    pub origin: Origin,
+    pub state: PairState,
+    pub why: Option<String>,
+    pub reason: Option<String>,
+    pub has_base: bool,
+}
+
+impl PairRow {
+    pub fn contract(&self) -> Pair {
+        Pair {
+            id: self.id,
+            connection: self.connection,
+            ours: self.ours,
+            theirs: self.theirs.clone(),
+            direction: self.direction,
+            origin: self.origin,
+            state: self.state,
+            why: self.why.clone(),
+        }
+    }
+}
+
+const PAIR_SELECT: &str = "SELECT p.id, p.person, p.connection, p.ours, c.url AS ours_url, c.name AS ours_name, \
+     c.created AS ours_created, p.theirs_system, p.theirs_kind, p.theirs, p.theirs_name, p.direction, p.origin, \
+     p.state, p.why, p.reason, p.has_base FROM pair p JOIN calendar c ON c.id = p.ours";
+
+const CONN_SELECT: &str = "SELECT id, person, provider, login, state, state_at, state_by, reason, credential, url, key, \
+     last_run_at, last_ok FROM connection";
+
+fn credential_text(c: &External) -> String {
+    format!("{}:{}:{}", c.system, c.kind, c.value)
+}
+
+fn credential_of(s: &str) -> Option<External> {
+    let mut it = s.splitn(3, ':');
+    External::new(it.next()?, it.next()?, it.next()?).ok()
+}
+
+fn conn_row(r: &Row) -> Res<ConnRow> {
+    let id: Pid = r.get("id");
+    let person: Pid = r.get("person");
+    let provider: String = r.get("provider");
+    let state: String = r.get("state");
+    let credential: Option<String> = r.get("credential");
+    Ok(ConnRow {
+        id: id.0.into(),
+        person: person.0.into(),
+        provider: unword(&provider)?,
+        login: r.get("login"),
+        state: unword(&state)?,
+        state_at: r.get("state_at"),
+        state_by: r.get("state_by"),
+        reason: r.get("reason"),
+        credential: credential.as_deref().and_then(credential_of),
+        url: r.get("url"),
+        key: r.get("key"),
+        last_run_at: r.get("last_run_at"),
+        last_ok: r.get("last_ok"),
+    })
+}
+
+fn pair_row(r: &Row) -> Res<PairRow> {
+    let id: Pid = r.get("id");
+    let person: Pid = r.get("person");
+    let connection: Pid = r.get("connection");
+    let ours: Pid = r.get("ours");
+    let direction: String = r.get("direction");
+    let origin: String = r.get("origin");
+    let state: String = r.get("state");
+    let theirs = External {
+        system: r.get("theirs_system"),
+        kind: r.get("theirs_kind"),
+        value: r.get("theirs"),
+    };
+    Ok(PairRow {
+        id: id.0.into(),
+        person: person.0.into(),
+        connection: connection.0.into(),
+        ours: ours.0.into(),
+        ours_url: r.get("ours_url"),
+        ours_name: r.get("ours_name"),
+        ours_created: r.get("ours_created"),
+        theirs,
+        theirs_name: r.get("theirs_name"),
+        direction: unword(&direction)?,
+        origin: unword(&origin)?,
+        state: unword(&state)?,
+        why: r.get("why"),
+        reason: r.get("reason"),
+        has_base: r.get("has_base"),
+    })
+}
+
+fn cal_row(r: &Row) -> Res<CalRow> {
+    let id: Pid = r.get("id");
+    let person: Pid = r.get("person");
+    let connection: Option<Pid> = r.get("connection");
+    Ok(CalRow {
+        id: id.0.into(),
+        person: person.0.into(),
+        side: r.get("side"),
+        connection: connection.map(|c| c.0.into()),
+        url: r.get("url"),
+        name: r.get("name"),
+        kind: r.get("kind"),
+        created: r.get("created"),
+        seen: r.get("seen"),
+    })
+}
+
+/// The migrations, in order. Each runs once, in a transaction, under an advisory lock.
+const MIGRATIONS: &[(&str, &str)] =
+    &[("0001_record", include_str!("../migrations/0001_record.sql"))];
+
+/// What a new pair is made of.
+pub struct NewPair {
+    pub ours: CalendarId,
+    pub theirs: External,
+    pub theirs_name: String,
+    pub direction: Direction,
+    pub origin: Origin,
+    pub state: PairState,
+    pub why: Option<String>,
+}
+
+/// What a new connection is made of.
+pub struct NewConnection<'a> {
+    pub person: &'a PersonId,
+    pub provider: Provider,
+    pub login: &'a str,
+    pub credential: Option<&'a External>,
+    pub url: Option<&'a str>,
+    pub key: Option<&'a str>,
+    pub state_by: &'a str,
+    pub pairs: &'a [NewPair],
+}
+
+#[derive(Clone)]
+pub struct Record {
+    pool: Pool,
+}
+
+impl Record {
+    /// Connects with a libpq style string or URL (`host=/run/pg dbname=calg user=calg`).
+    pub fn connect(conninfo: &str) -> Res<Record> {
+        let cfg: tokio_postgres::Config = conninfo
+            .parse()
+            .map_err(|e| Refusal::invalid(format!("database address: {e}")))?;
+        let mgr = Manager::from_config(
+            cfg,
+            tokio_postgres::NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(mgr).max_size(8).build().map_err(pool_err)?;
+        Ok(Record { pool })
+    }
+
+    pub async fn client(&self) -> Res<Object> {
+        self.pool.get().await.map_err(pool_err)
+    }
+
+    /// Runs every migration that has not run yet.
+    pub async fn migrate(&self) -> Res<()> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        tx.batch_execute(
+            "SELECT pg_advisory_xact_lock(7241001); \
+             CREATE TABLE IF NOT EXISTS schema_migration (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .await
+        .map_err(db_err)?;
+        for (version, sql) in MIGRATIONS {
+            let seen = tx
+                .query_opt(
+                    "SELECT 1 FROM schema_migration WHERE version = $1",
+                    &[version],
+                )
+                .await
+                .map_err(db_err)?;
+            if seen.is_none() {
+                tx.batch_execute(sql).await.map_err(db_err)?;
+                tx.execute(
+                    "INSERT INTO schema_migration (version) VALUES ($1)",
+                    &[version],
+                )
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
+    // ---- people -------------------------------------------------------------------------------
+
+    /// The person of an LLDAP user name; made on first sight.
+    pub async fn person(&self, name: &str) -> Res<PersonId> {
+        let c = self.client().await?;
+        let fresh = PersonId::mint()?;
+        let row = c
+            .query_one(
+                "INSERT INTO person (id, name) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+                &[&pid(fresh), &name],
+            )
+            .await
+            .map_err(db_err)?;
+        let id: Pid = row.get(0);
+        Ok(id.0.into())
+    }
+
+    pub async fn person_name(&self, id: &PersonId) -> Res<Option<String>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt("SELECT name FROM person WHERE id = $1", &[&pid(*id)])
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    pub async fn person_by_name(&self, name: &str) -> Res<Option<PersonId>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt("SELECT id FROM person WHERE name = $1", &[&name])
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| {
+            let id: Pid = r.get(0);
+            id.0.into()
+        }))
+    }
+
+    /// (removals, percent) of the person's bound on removals on our side in one run.
+    pub async fn limit(&self, person: &PersonId) -> Res<(u32, u32)> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT removals, percent FROM person WHERE id = $1",
+                &[&pid(*person)],
+            )
+            .await
+            .map_err(db_err)?;
+        match row {
+            Some(r) => {
+                let a: i32 = r.get(0);
+                let b: i32 = r.get(1);
+                Ok((a as u32, b as u32))
+            }
+            None => Err(Refusal::not_found(format!("person {person}"))),
+        }
+    }
+
+    pub async fn set_limit(
+        &self,
+        person: &PersonId,
+        removals: u32,
+        percent: Option<u32>,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        let removals =
+            i32::try_from(removals).map_err(|_| Refusal::invalid("removals too large"))?;
+        if let Some(p) = percent
+            && p > 100
+        {
+            return Err(Refusal::invalid("percent is 0 to 100"));
+        }
+        let n = c
+            .execute(
+                "UPDATE person SET removals = $2, percent = COALESCE($3, percent) WHERE id = $1",
+                &[&pid(*person), &removals, &percent.map(|p| p as i32)],
+            )
+            .await
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err(Refusal::not_found(format!("person {person}")));
+        }
+        Ok(())
+    }
+
+    // ---- calendars ----------------------------------------------------------------------------
+
+    /// One of our calendars (side ours); `created` says whether it exists on our server yet.
+    pub async fn add_our_calendar(
+        &self,
+        person: &PersonId,
+        name: &str,
+        url: &str,
+        kind: &str,
+        created: bool,
+    ) -> Res<CalRow> {
+        let c = self.client().await?;
+        let id = CalendarId::mint()?;
+        let row = c
+            .query_one(
+                "INSERT INTO calendar (id, person, side, url, name, kind, created) VALUES ($1, $2, 'ours', $3, $4, $5, $6) \
+                 ON CONFLICT (person, url) WHERE side = 'ours' DO UPDATE SET name = EXCLUDED.name, kind = EXCLUDED.kind, \
+                 created = calendar.created OR EXCLUDED.created \
+                 RETURNING id, person, side, connection, url, name, kind, created, seen",
+                &[&pid(id), &pid(*person), &url, &name, &kind, &created],
+            )
+            .await
+            .map_err(db_err)?;
+        cal_row(&row)
+    }
+
+    pub async fn our_calendars(&self, person: &PersonId) -> Res<Vec<CalRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT id, person, side, connection, url, name, kind, created, seen FROM calendar \
+                 WHERE person = $1 AND side = 'ours' ORDER BY name, url",
+                &[&pid(*person)],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(cal_row).collect()
+    }
+
+    pub async fn calendar(&self, id: &CalendarId) -> Res<Option<CalRow>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT id, person, side, connection, url, name, kind, created, seen FROM calendar WHERE id = $1",
+                &[&pid(*id)],
+            )
+            .await
+            .map_err(db_err)?;
+        row.as_ref().map(cal_row).transpose()
+    }
+
+    pub async fn set_calendar_created(&self, id: &CalendarId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE calendar SET created = true WHERE id = $1",
+            &[&pid(*id)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// A calendar of theirs seen by discovery (side theirs, kind external).
+    pub async fn upsert_theirs(
+        &self,
+        person: &PersonId,
+        connection: &ConnectionId,
+        url: &str,
+        name: &str,
+    ) -> Res<CalRow> {
+        let c = self.client().await?;
+        let id = CalendarId::mint()?;
+        let row = c
+            .query_one(
+                "INSERT INTO calendar (id, person, side, connection, url, name, kind) VALUES ($1, $2, 'theirs', $3, $4, $5, 'external') \
+                 ON CONFLICT (connection, url) WHERE side = 'theirs' DO UPDATE SET name = EXCLUDED.name, seen = true \
+                 RETURNING id, person, side, connection, url, name, kind, created, seen",
+                &[&pid(id), &pid(*person), &pid(*connection), &url, &name],
+            )
+            .await
+            .map_err(db_err)?;
+        cal_row(&row)
+    }
+
+    /// The calendars of theirs of a connection (what the last discovery saw, and what vanished).
+    pub async fn theirs_calendars(&self, connection: &ConnectionId) -> Res<Vec<CalRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "SELECT id, person, side, connection, url, name, kind, created, seen FROM calendar \
+                 WHERE connection = $1 AND side = 'theirs' ORDER BY name, url",
+                &[&pid(*connection)],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(cal_row).collect()
+    }
+
+    pub async fn set_theirs_seen(&self, connection: &ConnectionId, urls: &[String]) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE calendar SET seen = (url = ANY($2)) WHERE connection = $1 AND side = 'theirs'",
+            &[&pid(*connection), &urls],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    // ---- connections --------------------------------------------------------------------------
+
+    pub async fn connection(&self, id: &ConnectionId) -> Res<ConnRow> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(&format!("{CONN_SELECT} WHERE id = $1"), &[&pid(*id)])
+            .await
+            .map_err(db_err)?;
+        match row {
+            Some(r) => conn_row(&r),
+            None => Err(Refusal::not_found(format!("connection {id}"))),
+        }
+    }
+
+    pub async fn connections(&self, person: &PersonId) -> Res<Vec<ConnRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                &format!("{CONN_SELECT} WHERE person = $1 ORDER BY provider, login"),
+                &[&pid(*person)],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(conn_row).collect()
+    }
+
+    pub async fn live_connections(&self) -> Res<Vec<ConnRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(&format!("{CONN_SELECT} WHERE state = 'live'"), &[])
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(conn_row).collect()
+    }
+
+    pub async fn connection_by_login(
+        &self,
+        person: &PersonId,
+        provider: Provider,
+        login: &str,
+    ) -> Res<Option<ConnRow>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                &format!("{CONN_SELECT} WHERE person = $1 AND provider = $2 AND login = $3"),
+                &[&pid(*person), &word(&provider), &login],
+            )
+            .await
+            .map_err(db_err)?;
+        row.as_ref().map(conn_row).transpose()
+    }
+
+    /// A new `proposed` connection with its pairs, in one transaction (a failure leaves nothing).
+    pub async fn insert_connection(&self, new: &NewConnection<'_>) -> Res<ConnRow> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        let id = ConnectionId::mint()?;
+        let cred = new.credential.map(credential_text);
+        tx.execute(
+            "INSERT INTO connection (id, person, provider, login, state, state_by, credential, url, key) \
+             VALUES ($1, $2, $3, $4, 'proposed', $5, $6, $7, $8)",
+            &[
+                &pid(id),
+                &pid(*new.person),
+                &word(&new.provider),
+                &new.login,
+                &new.state_by,
+                &cred,
+                &new.url,
+                &new.key,
+            ],
+        )
+        .await
+        .map_err(|e| match e.code() {
+            Some(c) if *c == SqlState::UNIQUE_VIOLATION => Refusal::conflict(format!(
+                "a connection for {} at that provider exists",
+                new.login
+            )),
+            _ => db_err(e),
+        })?;
+        for p in new.pairs {
+            insert_pair_tx(&tx, new.person, &id, p).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        drop(c);
+        self.connection(&id).await
+    }
+
+    /// What a declaration says about an existing connection: where its secret is kept, its address, its key.
+    pub async fn update_connection_decl(
+        &self,
+        id: &ConnectionId,
+        credential: Option<&External>,
+        url: Option<&str>,
+        key: Option<&str>,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        let cred = credential.map(credential_text);
+        c.execute(
+            "UPDATE connection SET credential = $2, url = $3, key = $4 WHERE id = $1",
+            &[&pid(*id), &cred, &url, &key],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Changes the state of a connection (the time and the actor are recorded).
+    pub async fn set_connection_state(
+        &self,
+        id: &ConnectionId,
+        state: ConnectionState,
+        by: &str,
+        reason: Option<&str>,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE connection SET state = $2, state_at = now(), state_by = $3, reason = $4 WHERE id = $1",
+            &[&pid(*id), &word(&state), &by, &reason],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn set_connection_run(&self, id: &ConnectionId, ok: bool) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE connection SET last_run_at = now(), last_ok = $2 WHERE id = $1",
+            &[&pid(*id), &ok],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    // ---- pairs --------------------------------------------------------------------------------
+
+    pub async fn pair(&self, id: &PairId) -> Res<PairRow> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(&format!("{PAIR_SELECT} WHERE p.id = $1"), &[&pid(*id)])
+            .await
+            .map_err(db_err)?;
+        match row {
+            Some(r) => pair_row(&r),
+            None => Err(Refusal::not_found(format!("pair {id}"))),
+        }
+    }
+
+    pub async fn pairs(&self, person: &PersonId) -> Res<Vec<PairRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                &format!("{PAIR_SELECT} WHERE p.person = $1 ORDER BY c.name, p.theirs_name, p.id"),
+                &[&pid(*person)],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(pair_row).collect()
+    }
+
+    pub async fn pairs_of(&self, connection: &ConnectionId) -> Res<Vec<PairRow>> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                &format!(
+                    "{PAIR_SELECT} WHERE p.connection = $1 ORDER BY c.name, p.theirs_name, p.id"
+                ),
+                &[&pid(*connection)],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(pair_row).collect()
+    }
+
+    pub async fn insert_pair(
+        &self,
+        person: &PersonId,
+        connection: &ConnectionId,
+        new: &NewPair,
+    ) -> Res<PairRow> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        let id = insert_pair_tx(&tx, person, connection, new).await?;
+        tx.commit().await.map_err(db_err)?;
+        drop(c);
+        self.pair(&id).await
+    }
+
+    pub async fn set_pair_state(
+        &self,
+        id: &PairId,
+        state: PairState,
+        reason: Option<&str>,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET state = $2, reason = $3 WHERE id = $1",
+            &[&pid(*id), &word(&state), &reason],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// A tick: direction and origin, with the state it implies.
+    pub async fn set_pair_tick(
+        &self,
+        id: &PairId,
+        direction: Direction,
+        origin: Origin,
+        state: PairState,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET direction = $2, origin = $3, state = $4, reason = NULL WHERE id = $1",
+            &[&pid(*id), &word(&direction), &word(&origin), &word(&state)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn set_pair_has_base(&self, id: &PairId, has: bool) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET has_base = $2 WHERE id = $1",
+            &[&pid(*id), &has],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// A declared pair taken out of the declaration returns to `ticked` (kept, not deleted).
+    pub async fn undeclare_pair(&self, id: &PairId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET origin = 'ticked', why = NULL WHERE id = $1 AND origin = 'declared'",
+            &[&pid(*id)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Updates what a declaration says about an existing pair.
+    pub async fn redeclare_pair(
+        &self,
+        id: &PairId,
+        direction: Direction,
+        state: PairState,
+        why: &str,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET origin = 'declared', why = $4, direction = $2, state = $3 WHERE id = $1",
+            &[&pid(*id), &word(&direction), &word(&state), &why],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    // ---- idempotency --------------------------------------------------------------------------
+
+    /// The stored answer of an earlier call with this key: `Ok(None)` when new, `conflict` when the key
+    /// was used for other input.
+    pub async fn replay<T: DeserializeOwned>(
+        &self,
+        op: &str,
+        key: &str,
+        input: &impl Serialize,
+    ) -> Res<Option<T>> {
+        let input = serde_json::to_string(input).map_err(|e| Refusal::invalid(e.to_string()))?;
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT input, output FROM idempotency WHERE op = $1 AND key = $2",
+                &[&op, &key],
+            )
+            .await
+            .map_err(db_err)?;
+        match row {
+            None => Ok(None),
+            Some(r) => {
+                let seen: String = r.get(0);
+                let out: String = r.get(1);
+                if seen != input {
+                    return Err(Refusal::conflict(format!(
+                        "idempotency key {key} was used for other input"
+                    )));
+                }
+                serde_json::from_str(&out)
+                    .map(Some)
+                    .map_err(|e| Refusal::unavailable(format!("stored answer: {e}")))
+            }
+        }
+    }
+
+    pub async fn remember(
+        &self,
+        op: &str,
+        key: &str,
+        input: &impl Serialize,
+        output: &impl Serialize,
+    ) -> Res<()> {
+        let input = serde_json::to_string(input).map_err(|e| Refusal::invalid(e.to_string()))?;
+        let output = serde_json::to_string(output).map_err(|e| Refusal::invalid(e.to_string()))?;
+        let c = self.client().await?;
+        c.execute(
+            "INSERT INTO idempotency (op, key, input, output) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            &[&op, &key, &input, &output],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+async fn insert_pair_tx(
+    tx: &deadpool_postgres::Transaction<'_>,
+    person: &PersonId,
+    connection: &ConnectionId,
+    p: &NewPair,
+) -> Res<PairId> {
+    p.theirs.check()?;
+    let id = PairId::mint()?;
+    // our calendar is the person's own
+    let own = tx
+        .query_opt(
+            "SELECT 1 FROM calendar WHERE id = $1 AND person = $2 AND side = 'ours'",
+            &[&pid(p.ours), &pid(*person)],
+        )
+        .await
+        .map_err(db_err)?;
+    if own.is_none() {
+        return Err(Refusal::invalid(format!(
+            "calendar {} is not the person's",
+            p.ours
+        )));
+    }
+    tx.execute(
+        "INSERT INTO pair (id, person, connection, ours, theirs_system, theirs_kind, theirs, theirs_name, direction, origin, state, why) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        &[
+            &pid(id),
+            &pid(*person),
+            &pid(*connection),
+            &pid(p.ours),
+            &p.theirs.system,
+            &p.theirs.kind,
+            &p.theirs.value,
+            &p.theirs_name,
+            &word(&p.direction),
+            &word(&p.origin),
+            &word(&p.state),
+            &p.why,
+        ],
+    )
+    .await
+    .map_err(|e| match e.code() {
+        Some(c) if *c == SqlState::UNIQUE_VIOLATION => {
+            Refusal::conflict("a pair per calendar of theirs and ours")
+        }
+        _ => db_err(e),
+    })?;
+    Ok(id)
+}

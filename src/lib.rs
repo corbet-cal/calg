@@ -17,6 +17,11 @@
 //! * `only` limits an `apply` or `check` to one named pair (the first live test of a new setup), and resolves only
 //!   that pair's two calendars.
 
+pub mod decl;
+pub mod declare;
+pub mod engine;
+pub mod record;
+
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};

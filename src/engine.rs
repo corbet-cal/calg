@@ -1,0 +1,360 @@
+//! The seam (S9): pairs in, operations out. Nothing outside this module and its implementations knows how
+//! the two sides are kept the same; the record and the API never carry the word "engine".
+//!
+//! A [`Run`] names the pairs of ONE connection. [`Engine::plan`] only reads. [`Engine::execute`] plans each
+//! pair, asks the [`Gate`] (the stop flag, the removal limit, the previewed plan), and executes the pair's
+//! batch only when the gate says so. A pair is a unit: a batch is executed or dropped as a whole.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    future::Future,
+    sync::Mutex,
+    time::Duration,
+};
+
+use call::id::{ConnectionId, PairId};
+use call::slots::g::{Op, Planned};
+
+/// A secret that never prints.
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Secret {
+        Secret(s.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+/// A CalDAV server and the login to it.
+#[derive(Clone, Debug)]
+pub struct Access {
+    /// Where discovery starts (a collections home or a context path).
+    pub url: String,
+    pub user: String,
+    pub secret: Secret,
+}
+
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    pub ours: Access,
+    pub theirs: Access,
+}
+
+/// A calendar a server holds (a collection of events).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscCal {
+    pub href: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Discovered {
+    pub ours: Vec<DiscCal>,
+    pub theirs: Vec<DiscCal>,
+}
+
+/// Which side wins a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Winner {
+    Ours,
+    Theirs,
+}
+
+/// One pair of calendars to run.
+#[derive(Clone, Debug)]
+pub struct PairRun {
+    pub pair: PairId,
+    /// The collection on our server (made before the run when missing).
+    pub ours_href: String,
+    pub ours_name: String,
+    /// The collection of theirs.
+    pub theirs_href: String,
+    /// The pair ran before: its status file must exist, else the pair stops (M5).
+    pub expect_base: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub connection: ConnectionId,
+    pub endpoints: Endpoints,
+    pub pairs: Vec<PairRun>,
+    /// Decides the conflicts of this run. The steady state is `Ours`; the first run's winner is chosen in the preview.
+    pub winner: Winner,
+}
+
+/// What one pair's batch would do.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PairPlan {
+    pub pair: Option<PairId>,
+    pub ops: Vec<Planned>,
+    /// How many events our calendar holds (for the percent half of the removal limit), when known.
+    pub our_items: Option<usize>,
+    /// The pair ran before but its status file is gone: the plan treats everything as new (it shows in the
+    /// preview); a run executes such a pair only when it may start again (`Run::pair.expect_base` false).
+    pub base_missing: bool,
+    /// A reason the pair cannot be planned or must wait (a calendar emptied on one side, a calendar gone).
+    pub blocked: Option<Block>,
+}
+
+/// Why a pair did nothing this time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// A calendar was emptied on one side; nothing was applied (the person decides, `held`).
+    Emptied(String),
+    /// The status file of a pair that ran before is missing (`stopped`, returns through the preview).
+    BaseMissing,
+    /// Their calendar is gone (`stopped` with the reason).
+    Gone(String),
+    /// The pair could not be planned or executed (the text goes to the activity as an error row).
+    Failed(String),
+}
+
+/// The gate's answer for one pair, asked after its plan and before its batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Execute,
+    /// The pair waits for the person: `held` with the reason.
+    Hold(String),
+}
+
+/// What the service lets the engine ask while it works.
+pub trait Gate: Send + Sync {
+    /// Checked before every pair, every batch and every item (D9).
+    fn stopped(&self) -> bool;
+    fn decide(&self, plan: &PairPlan) -> Decision;
+}
+
+/// What happened to one pair in a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Executed (possibly with no operation at all).
+    Done,
+    /// The gate said hold; nothing was executed.
+    Held(String),
+    /// The stop flag was seen; operations done so far stand.
+    Stopped,
+    Blocked(Block),
+}
+
+/// One executed operation: the plan's, and what came of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Done {
+    pub planned: Planned,
+    /// `None`: it went through.
+    pub error: Option<String>,
+    /// For a conflict: the text of the copy that lost (never lost to the person).
+    pub lost: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairReport {
+    pub plan: PairPlan,
+    pub outcome: Outcome,
+    pub done: Vec<Done>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// 429 or 5xx: back off, honouring the server's Retry-After.
+    Busy,
+    /// The login is refused.
+    Login,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineError {
+    pub fault: Fault,
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl EngineError {
+    pub fn other(message: impl Into<String>) -> Self {
+        EngineError {
+            fault: Fault::Other,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+pub trait Engine: Send + Sync + 'static {
+    /// The calendars both servers hold that hold events.
+    fn discover(
+        &self,
+        endpoints: &Endpoints,
+    ) -> impl Future<Output = Result<Discovered, EngineError>> + Send;
+    /// What a run would do, per pair. Writes nothing (not even a missing calendar of ours).
+    fn plan(&self, run: &Run) -> impl Future<Output = Result<Vec<PairPlan>, EngineError>> + Send;
+    /// Makes our calendars (E6), plans each pair, asks the gate, executes the batches the gate lets through.
+    fn execute(
+        &self,
+        run: &Run,
+        gate: &dyn Gate,
+    ) -> impl Future<Output = Result<Vec<PairReport>, EngineError>> + Send;
+}
+
+/// An engine that does what a test tells it (the stand-in for `contract::gateway` and the service tests).
+/// `seed` replaces the plan of a connection; `plan` reads it, `execute` consumes it.
+#[derive(Default)]
+pub struct Scripted {
+    inner: Mutex<ScriptState>,
+}
+
+#[derive(Default)]
+struct ScriptState {
+    plans: BTreeMap<ConnectionId, Vec<Planned>>,
+    failing: BTreeMap<String, String>,
+    discovered: Discovered,
+    our_items: Option<usize>,
+    base: BTreeSet<PairId>,
+    blocked: BTreeMap<PairId, Block>,
+    executed: Vec<(ConnectionId, usize)>,
+}
+
+impl Scripted {
+    pub fn seed(&self, connection: &ConnectionId, ops: Vec<Planned>) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .plans
+            .insert(*connection, ops);
+    }
+    /// An operation on this uid fails with the message.
+    pub fn fail(&self, uid: &str, message: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .failing
+            .insert(uid.into(), message.into());
+    }
+    pub fn heal(&self, uid: &str) {
+        self.inner.lock().expect("lock").failing.remove(uid);
+    }
+    pub fn set_discovered(&self, d: Discovered) {
+        self.inner.lock().expect("lock").discovered = d;
+    }
+    pub fn set_our_items(&self, n: Option<usize>) {
+        self.inner.lock().expect("lock").our_items = n;
+    }
+    /// A pair's status file is gone: `expect_base` pairs block.
+    pub fn lose_base(&self, pair: &PairId) {
+        self.inner.lock().expect("lock").base.remove(pair);
+    }
+    pub fn block(&self, pair: &PairId, why: Block) {
+        self.inner.lock().expect("lock").blocked.insert(*pair, why);
+    }
+    /// How many times `execute` ran for a connection, with the number of its operations.
+    pub fn executed(&self) -> Vec<(ConnectionId, usize)> {
+        self.inner.lock().expect("lock").executed.clone()
+    }
+}
+
+impl Engine for Scripted {
+    async fn discover(&self, _: &Endpoints) -> Result<Discovered, EngineError> {
+        Ok(self.inner.lock().expect("lock").discovered.clone())
+    }
+
+    async fn plan(&self, run: &Run) -> Result<Vec<PairPlan>, EngineError> {
+        let s = self.inner.lock().expect("lock");
+        let seeded = s.plans.get(&run.connection).cloned().unwrap_or_default();
+        Ok(run
+            .pairs
+            .iter()
+            .map(|p| PairPlan {
+                pair: Some(p.pair),
+                ops: seeded
+                    .iter()
+                    .filter(|o| o.pair == p.pair)
+                    .cloned()
+                    .collect(),
+                our_items: s.our_items,
+                base_missing: p.expect_base && !s.base.contains(&p.pair),
+                blocked: s.blocked.get(&p.pair).cloned(),
+            })
+            .collect())
+    }
+
+    async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Vec<PairReport>, EngineError> {
+        let plans = self.plan(run).await?;
+        let mut reports = Vec::new();
+        for plan in plans {
+            if gate.stopped() {
+                reports.push(PairReport {
+                    plan,
+                    outcome: Outcome::Stopped,
+                    done: Vec::new(),
+                });
+                continue;
+            }
+            let blocked = plan.blocked.clone().or_else(|| {
+                run.pairs
+                    .iter()
+                    .find(|p| Some(p.pair) == plan.pair && p.expect_base && plan.base_missing)
+                    .map(|_| Block::BaseMissing)
+            });
+            if let Some(b) = blocked {
+                reports.push(PairReport {
+                    plan,
+                    outcome: Outcome::Blocked(b),
+                    done: Vec::new(),
+                });
+                continue;
+            }
+            if let Decision::Hold(why) = gate.decide(&plan) {
+                reports.push(PairReport {
+                    plan,
+                    outcome: Outcome::Held(why),
+                    done: Vec::new(),
+                });
+                continue;
+            }
+            let failing = self.inner.lock().expect("lock").failing.clone();
+            let mut done = Vec::new();
+            let mut outcome = Outcome::Done;
+            for op in &plan.ops {
+                if gate.stopped() {
+                    outcome = Outcome::Stopped;
+                    break;
+                }
+                done.push(Done {
+                    planned: op.clone(),
+                    error: failing.get(&op.uid).cloned(),
+                    lost: (op.op == Op::Conflict).then(|| op.detail.clone()),
+                });
+            }
+            if let Some(p) = plan.pair {
+                self.inner.lock().expect("lock").base.insert(p);
+            }
+            reports.push(PairReport {
+                plan,
+                outcome,
+                done,
+            });
+        }
+        let mut s = self.inner.lock().expect("lock");
+        s.plans.remove(&run.connection);
+        s.executed
+            .push((run.connection, reports.iter().map(|r| r.done.len()).sum()));
+        Ok(reports)
+    }
+}
