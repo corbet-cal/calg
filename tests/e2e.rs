@@ -805,3 +805,177 @@ async fn a_lost_status_file_stops_the_pair_and_resume_recovers_it() {
     same(&name);
     assert_eq!(ours.events(&name).len(), 5);
 }
+
+/// The real binary: `calg serve` with a declaration, secret files and both servers. It applies the declaration
+/// (the connection arrives `proposed`, S7), reads both servers, proposes the pair, serves the API (401 without a
+/// session) and stops on a signal. Nothing syncs: nothing was confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn calg_serve_applies_the_declaration_and_proposes_without_syncing() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let name = world::unique("smoke");
+    theirs.mkcal(&name);
+    theirs.put(&name, "s1", &ics("s1", "Smoke", 0, &[]));
+    let pg = pg::Pg::start();
+    let rec = pg.record("e2e_serve").await;
+    let dir = tempfile::tempdir().expect("dir");
+    let creds = dir.path().join("creds");
+    std::fs::create_dir_all(creds.join("ours")).expect("creds");
+    std::fs::write(
+        creds.join("ours/alice"),
+        format!("{}\n", world::env("CALG_E2E_OURS_PASS")),
+    )
+    .expect("secret");
+    std::fs::write(
+        creds.join("alice-ext"),
+        format!("{}\n", world::env("CALG_E2E_THEIRS_PASS")),
+    )
+    .expect("secret");
+    let decl = dir.path().join("decl.json");
+    let declaration = serde_json::json!({ "alice": {
+        "server": { "account": world::env("CALG_E2E_OURS_USER") },
+        "own": [name.clone()],
+        "external": { "ext": {
+            "provider": "caldav", "login": world::env("CALG_E2E_THEIRS_USER"),
+            "url": world::env("CALG_E2E_THEIRS"), "import": "all"
+        } } } });
+    std::fs::write(&decl, declaration.to_string()).expect("declaration");
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+        l.local_addr().expect("addr").port()
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_calg"))
+        .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
+        .args(["--database", &pg.conninfo("e2e_serve")])
+        .arg("--declaration")
+        .arg(&decl)
+        .arg("--status-dir")
+        .arg(dir.path().join("status"))
+        .arg("--credentials")
+        .arg(&creds)
+        .args(["--ours-url", "http://127.0.0.1:8080/dav/cal/{account}/"])
+        .args(["--public-url", &format!("http://127.0.0.1:{port}")])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("calg serve");
+    // it says when it listens (the declaration and both servers are read before that)
+    let err = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                return;
+            }
+        }
+    });
+    let mut log = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(l) => {
+                let done = l.contains("listening on");
+                log.push(l);
+                if done {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                panic!("calg serve did not start: {log:?}");
+            }
+        }
+    }
+    let url = format!("http://127.0.0.1:{port}");
+    let (status, body) = tokio::task::spawn_blocking(move || {
+        let r = ureq::get(&format!("{url}/api/me")).call();
+        let (s1, _) = match r {
+            Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+            Err(e) => panic!("{e}"),
+        };
+        let h = ureq::get(&format!("{url}/healthz"))
+            .call()
+            .expect("healthz")
+            .status();
+        (s1, h)
+    })
+    .await
+    .expect("join");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!((status, body), (401, 200), "{log:?}");
+
+    let alice = rec
+        .person_by_name("alice")
+        .await
+        .expect("rec")
+        .expect("alice");
+    let conns = rec.connections(&alice).await.expect("connections");
+    assert_eq!(conns.len(), 1);
+    assert_eq!(
+        conns[0].state,
+        ConnectionState::Proposed,
+        "a declared connection arrives proposed"
+    );
+    assert_eq!(
+        conns[0].credential.as_ref().map(|c| c.value.as_str()),
+        Some("alice-ext"),
+        "a reference, never the secret"
+    );
+    let pairs = rec.pairs_of(&conns[0].id).await.expect("pairs");
+    // every calendar of the account is proposed (the other tests of this run left theirs behind); ours is the
+    // one of the same name
+    let mine = pairs
+        .iter()
+        .find(|p| p.theirs_name == name)
+        .unwrap_or_else(|| panic!("a pair for {name}: {log:?}"));
+    assert_eq!(mine.ours_name, name);
+    assert_eq!(mine.state, PairState::Proposed);
+    assert!(
+        pairs.iter().all(|p| p.state == PairState::Proposed),
+        "nothing is live before the person confirms"
+    );
+    assert!(
+        !ours.exists(&name) || ours.events(&name).is_empty(),
+        "nothing synced"
+    );
+    assert_eq!(theirs.events(&name).len(), 1);
+}
+
+/// An idle run (nothing changed anywhere) costs a handful of requests: the listings of both servers, one
+/// report per calendar of each side. The number is printed for the run sheet and bounded here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn an_idle_run_costs_a_handful_of_requests() {
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let cal = world::unique("idle");
+    ours.mkcal(&cal);
+    theirs.mkcal(&cal);
+    for i in 0..20 {
+        theirs.put(
+            &cal,
+            &format!("i{i}"),
+            &ics(&format!("i{i}"), &format!("Idle {i}"), 0, &[]),
+        );
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let mut run = run_for(&cal, false);
+    let first = engine.execute(&run, &gate).await.expect("first");
+    assert!(matches!(first.pairs[0].outcome, Outcome::Done));
+    run.pairs[0].expect_base = true;
+    let idle = engine.execute(&run, &gate).await.expect("idle");
+    assert!(idle.pairs[0].done.is_empty(), "nothing to do");
+    eprintln!(
+        "idle run: {} requests for 20 events (first run: {})",
+        idle.requests, first.requests
+    );
+    assert!(
+        idle.requests <= 25,
+        "an idle run is cheap: {} requests",
+        idle.requests
+    );
+}

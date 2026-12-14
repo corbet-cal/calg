@@ -257,6 +257,8 @@ struct ScriptState {
     base: BTreeSet<PairId>,
     blocked: BTreeMap<PairId, Block>,
     executed: Vec<(ConnectionId, usize)>,
+    backoff: Option<Backoff>,
+    fail_run: Option<EngineError>,
 }
 
 impl Scripted {
@@ -291,6 +293,16 @@ impl Scripted {
     pub fn block(&self, pair: &PairId, why: Block) {
         self.inner.lock().expect("lock").blocked.insert(*pair, why);
     }
+    /// The server asks for less traffic: every run reports this back-off.
+    pub fn set_backoff(&self, retry_after: Option<Duration>) {
+        self.inner.lock().expect("lock").backoff = retry_after.map(|r| Backoff {
+            retry_after: Some(r),
+        });
+    }
+    /// Every run fails as a whole with this error (a refused login, an unreachable server).
+    pub fn fail_runs(&self, e: Option<EngineError>) {
+        self.inner.lock().expect("lock").fail_run = e;
+    }
     /// How many times `execute` ran for a connection, with the number of its operations.
     pub fn executed(&self) -> Vec<(ConnectionId, usize)> {
         self.inner.lock().expect("lock").executed.clone()
@@ -323,6 +335,15 @@ impl Engine for Scripted {
     }
 
     async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
+        let failing = self.inner.lock().expect("lock").fail_run.clone();
+        if let Some(e) = failing {
+            self.inner
+                .lock()
+                .expect("lock")
+                .executed
+                .push((run.connection, 0));
+            return Err(e);
+        }
         let plans = self.plan(run).await?;
         let mut reports = Vec::new();
         for plan in plans {
@@ -383,9 +404,10 @@ impl Engine for Scripted {
         s.plans.remove(&run.connection);
         s.executed
             .push((run.connection, reports.iter().map(|r| r.done.len()).sum()));
+        let backoff = s.backoff;
         Ok(Report {
             pairs: reports,
-            backoff: None,
+            backoff,
             requests: 0,
         })
     }

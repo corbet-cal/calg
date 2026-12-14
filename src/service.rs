@@ -1076,17 +1076,15 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 if still_live && current.state == PairState::Live {
                     rec.set_pair_state(&pair.id, PairState::Held, Some(why))
                         .await?;
-                    let row = self
-                        .note(
-                            &conn.person,
-                            NewAct::state(
-                                conn.id,
-                                Some(pair.id),
-                                format!("{} is held: {why}", pair.ours_name),
-                            ),
-                        )
-                        .await?;
-                    rows.push(row);
+                    self.note(
+                        &conn.person,
+                        NewAct::state(
+                            conn.id,
+                            Some(pair.id),
+                            format!("{} is held: {why}", pair.ours_name),
+                        ),
+                    )
+                    .await?;
                 }
             }
             Outcome::Blocked(b) => match b {

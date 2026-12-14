@@ -260,21 +260,44 @@ impl VEngine {
         stop: Arc<AtomicBool>,
         tap: Arc<Tap>,
     ) -> Result<Arc<dyn Storage>, EngineError> {
-        let client = dav::guarded(access, stop, tap.clone());
-        let url = access
+        let url: http::Uri = access
             .url
             .parse()
             .map_err(|e| EngineError::other(format!("the address {:?}: {e}", access.url)))?;
-        let webdav = WebDavClient::new(url, client);
-        let mode = match access.start {
-            Start::Home => DiscoveryMode::Collections,
-            Start::Context => DiscoveryMode::Context,
+        // a provider's context path first (principal, then the calendar home); a server whose address is the
+        // collection home itself answers that with a refusal, then the collections under it are listed
+        let modes: &[DiscoveryMode] = match access.start {
+            Start::Home => &[DiscoveryMode::Collections],
+            Start::Context => &[DiscoveryMode::Context, DiscoveryMode::Collections],
         };
-        let s = CalDavStorage::builder(webdav)
-            .with_discovery(mode)
-            .build()
-            .await
-            .map_err(|e| err("connecting", &e, &tap))?;
+        let mut first = None;
+        let mut built = None;
+        for mode in modes {
+            let client = dav::guarded(access, stop.clone(), tap.clone());
+            match CalDavStorage::builder(WebDavClient::new(url.clone(), client))
+                .with_discovery(*mode)
+                .build()
+                .await
+            {
+                Ok(s) => {
+                    built = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    let e = err("connecting", &e, &tap);
+                    // a refused login is the same in every mode
+                    if e.fault == Fault::Login {
+                        return Err(e);
+                    }
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        let Some(s) = built else {
+            return Err(first.unwrap_or_else(|| {
+                EngineError::other("connecting: no way to discover calendars")
+            }));
+        };
         // the mail rule: every read and write of an item passes the wrapper (E8)
         Ok(Mailsafe::wrap(Arc::new(s)))
     }

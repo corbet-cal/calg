@@ -767,3 +767,30 @@ async fn ticks_the_declared_lock_review_and_the_stream_with_replay() {
         "the replay is every row after Last-Event-ID, in order"
     );
 }
+
+/// With the `page` feature the built page is in the binary and served without a session (it signs in itself);
+/// without it the route says so. `cargo test --features page` needs `web/dist` (npm run build).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_is_served_from_the_binary_when_the_feature_is_on() {
+    let w = world("http_page").await;
+    let r = call("GET", format!("{}/", w.base), vec![], None).await;
+    if cfg!(feature = "page") {
+        assert_eq!(r.status, 200);
+        assert!(
+            r.header("content-type")
+                .unwrap_or_default()
+                .starts_with("text/html")
+        );
+        assert!(r.body.contains("<html"), "{}", r.body);
+        let r = call("GET", format!("{}/traffic", w.base), vec![], None).await;
+        assert_eq!(
+            r.status, 200,
+            "an unknown path without an extension is the page itself"
+        );
+        let r = call("GET", format!("{}/nothing.js", w.base), vec![], None).await;
+        assert_eq!(r.status, 404);
+    } else {
+        assert_eq!(r.status, 404);
+        assert!(r.body.contains("not built into this binary"));
+    }
+}

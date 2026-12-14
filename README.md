@@ -25,7 +25,27 @@ Exit codes: 0 holds (or applied), 3 drift (check only), 1 error (unknown account
 
 The declaration is JSON and belongs to ONE Keeper user (the API token is that person's; a second person gets a second file and a second token): `user` (a label, optional), `accounts` (a key, the provider and the login as Keeper shows it), `pairs` (a unique `name`, a `server` side and a `provider` side, each an account key and a calendar name, and optional `set`: Keeper settings written on BOTH calendars, because settings belong to the source calendar and in a pair each calendar is a source), `settings` (a selector and the keys to set) and `mappings` (one-way rules: a source selector and destination selectors). A selector names an account and either one calendar or, without `calendar`, every calendar of the account minus `except`. `tests/common/mod.rs` holds a complete example (`DECL`).
 
+## calg serve: the sync page and the engine
+
+`calg serve` keeps a person's calendars the same as the calendars of outside accounts (iCloud, Fastmail, any CalDAV server), both ways, and serves the sync page. Nothing syncs before the person confirms it in the page. `openapi.yaml` is the page's API.
+
+```
+calg serve --database "host=/run/postgresql user=calg dbname=calg" --declaration people.json \
+  --status-dir /var/lib/calg/status --credentials /run/secrets/calg \
+  --ours-url "https://mail.example.org/dav/cal/{account}/" --public-url https://sync.example.org \
+  --oidc-issuer https://id.example.org --oidc-client calg-page
+```
+
+* **Record** (PostgreSQL, migrations embedded and run at start): people, connections, calendars, pairs, traffic. Connections arrive `proposed` from the declaration (`people.<name>.external.<key>`); pairs are proposed from discovery; declared pairs are locked and carry their `why`. The declaration is read at start and again whenever the file changes (the kernel tells, nothing polls).
+* **Engine** (vstorage, pimsync's core): one pair and one status file (`--status-dir/<pair id>.status`) per calendar pair; a live pair whose status file is gone stops with a reason and returns through a preview. Our side wins conflicts, the losing text is kept in the traffic row. A calendar emptied on one side holds the pair; more removals on our side than the person's rule allows (default 10 events or 10 %) hold it too.
+* **Mail rule**: no invitation or cancellation ever leaves our server because of a sync. Every event written to either side carries `SCHEDULE-AGENT=CLIENT` on every ATTENDEE and ORGANIZER, every delete carries `Schedule-Reply: F`. `tests/e2e.rs` proves it against Stalwart 1.2.4 with a mail sink.
+* **Sign-in**: OpenID Connect authorization code with PKCE, public client (no secret), no password route. The session cookie is HttpOnly, Secure, SameSite=Strict; every write needs an `Origin` equal to `--public-url`.
+* **Secrets**: only files under `--credentials` (`ours/<person>` for the account on our server, one file named by the connection's reference for each outside account), read when a run needs them, never logged, never stored in the record.
+* **Page**: build `web/` (`npm ci && npm run build`) and compile with `--features page` to embed it; without the feature the binary serves the API only and `cargo test` needs no Node.
+
 ## Tests
+
+`cargo test` runs the Keeper tests below and, on a PostgreSQL it starts itself (`initdb` and `pg_ctl` on `PATH` or in `CALG_PG_BIN`): the record, the contract test of the gateway slot (`call::contract::gateway`), the service rules, the HTTP API with a sign-in through a small identity provider. `tests/e2e/run.sh` runs the end-to-end tests (`#[ignore]`d otherwise) against a local Stalwart 1.2.4 and a local Radicale inside an unprivileged network namespace, with a mail sink; its header lists the environment it needs.
 
 `cargo test`: a fake Keeper that mirrors the semantics read from Keeper's source (bearer token, replacing destination list, partial settings patch, writable destinations only) records every request. The tests prove: check writes nothing; apply converges; a second apply writes nothing; only differing declared keys are sent; things made in the web interface survive; a deleted declared rule is restored without losing the interface's rule; the one-way echo guard; unknown names change nothing; real process exit codes 0, 3 and 1; for pairs: both rules of a pair are made and kept, settings land on both calendars, `--only` touches only its pair, a pair that lost one direction is reported and restored, one partner per calendar, a setting declared twice with different values is refused before any write.
 

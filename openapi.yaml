@@ -38,7 +38,7 @@ paths:
       summary: Start the OIDC sign-in (authorization code with PKCE)
       security: []
       responses:
-        "302":
+        "303":
           description: Redirect to the identity provider.
           headers:
             Location: { schema: { type: string } }
@@ -52,7 +52,7 @@ paths:
         - { name: code, in: query, required: true, schema: { type: string } }
         - { name: state, in: query, required: true, schema: { type: string } }
       responses:
-        "302":
+        "303":
           description: Signed in; the session cookie is set (HttpOnly, Secure, SameSite=Strict).
           headers:
             Location: { schema: { type: string } }
@@ -148,8 +148,10 @@ paths:
       summary: Tick a cell that has no pair yet
       description: |
         Creates a pair of origin `ticked` for one of our calendars and one connection. The outside
-        calendar is matched by name or created at the next confirmed run. Under a live connection the
-        pair goes live at once and an activity row says so; under a proposed one it stays proposed.
+        calendar is the free one of the same name; when there is none the answer is 409 with type
+        `no-calendar-of-theirs` (creating the outside calendar is not built yet). Under a live connection
+        the pair goes live at once and an activity row says so; under a proposed one it stays proposed,
+        under a stopped one it is `stopped`.
       requestBody:
         required: true
         content:
@@ -258,7 +260,7 @@ paths:
       parameters:
         - name: after
           in: query
-          description: Return rows with an id greater than this one.
+          description: Return the rows written after this one (insertion order; ids are not ordered within one millisecond).
           schema: { $ref: "#/components/schemas/Id" }
         - name: limit
           in: query
