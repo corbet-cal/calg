@@ -50,8 +50,20 @@
                 </details>
               {/if}
               {#each x.conflicts ?? [] as c}
-                <div class="warn small">
-                  conflict: {c.title}. The {c.loser === "ours" ? "server's" : "outside"} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
+                {@const sideName = { ours: "our server", theirs: "the outside account" }}
+                {@const copyName = { ours: "server's", theirs: "outside" }}
+                {@const known = c.loser === "ours" ? "theirs" : "ours"}
+                {@const other = c.loser}
+                <div class="warn small" data-testid="conflict">
+                  conflict: {c.title}.
+                  {#if p.first_run && !winner}
+                    If {sideName[known]} wins, the {copyName[other]} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
+                    If {sideName[other]} wins, the {copyName[known]} copy loses.
+                  {:else if p.first_run && winner !== known}
+                    The {copyName[winner === "ours" ? "theirs" : "ours"]} copy loses.
+                  {:else}
+                    The {copyName[other]} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
+                  {/if}
                 </div>
               {/each}
             </td>

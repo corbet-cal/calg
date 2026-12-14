@@ -10,7 +10,7 @@
 
 <p class="muted">
   Nothing is copied until you confirm a connection and read what will happen. Stop halts a connection at once and
-  deletes nothing; an item already in flight finishes. Changes on the outside account arrive within five minutes.
+  deletes nothing; the run is stopped where it is and planned again next time. Changes on the outside account arrive within five minutes.
 </p>
 
 <table class="list">

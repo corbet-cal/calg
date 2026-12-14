@@ -116,8 +116,8 @@ paths:
       operationId: stopConnection
       summary: Stop a connection at once
       description: |
-        State becomes `stopped`. Checked before every batch and every item; a request already in
-        flight completes. Nothing is deleted anywhere. Stopping a stopped connection is a 200.
+        State becomes `stopped`. Checked before every batch and every item and before every write: the run is stopped
+        where it is and planned again next time. Nothing is deleted anywhere. Stopping a stopped connection is a 200.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":

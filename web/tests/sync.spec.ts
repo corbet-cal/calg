@@ -21,10 +21,16 @@ test("Confirm a proposed connection goes through the preview", async ({ page }, 
   await expect(dialog(page)).toBeVisible();
   await expect(dialog(page)).toContainText("Nothing has been written yet");
   await expect(dialog(page)).toContainText("conflict: Interview with Acme");
+  // until the winner is chosen the loser is named only as "if <side> wins"
+  await expect(dialog(page).getByTestId("conflict")).toContainText("If our server wins, the outside copy loses.");
+  await expect(dialog(page).getByTestId("conflict")).toContainText("If the outside account wins, the server's copy loses.");
   const execute = dialog(page).getByRole("button", { name: "Execute" });
   await expect(execute).toBeDisabled(); // the first run needs a winner
   await shot(page, info.project.name, "preview");
+  await dialog(page).getByLabel("The outside account wins").check();
+  await expect(dialog(page).getByTestId("conflict")).toContainText("The server's copy loses.");
   await dialog(page).getByLabel("Our server wins").check();
+  await expect(dialog(page).getByTestId("conflict")).toContainText("The outside copy loses. It said: Interview, 10:00");
   await execute.click();
 
   await expect(dialog(page)).toBeHidden();
