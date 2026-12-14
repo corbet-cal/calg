@@ -3,8 +3,8 @@
 //! watch on its directory, no timer).
 //!
 //! ```json
-//! { "people": { "richc": {
-//!     "server": { "account": "richc" },
+//! { "people": { "alice": {
+//!     "server": { "account": "alice" },
 //!     "own": ["main", "focus"],
 //!     "external": { "icloud": {
 //!         "provider": "icloud", "login": "me@icloud.example", "url": "https://caldav.icloud.com/",
@@ -250,8 +250,8 @@ pub fn slug(name: &str) -> String {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r#"{ "people": { "richc": {
-        "server": { "account": "richc" },
+    const SAMPLE: &str = r#"{ "people": { "alice": {
+        "server": { "account": "alice" },
         "own": ["main", "focus"],
         "ignored": 1,
         "external": { "icloud": {
@@ -264,8 +264,8 @@ mod tests {
     #[test]
     fn the_shape_of_the_addendum_is_read() {
         let d = Declaration::parse(SAMPLE).expect("parse");
-        let p = &d.people["richc"];
-        assert_eq!(p.server.account.as_deref(), Some("richc"));
+        let p = &d.people["alice"];
+        assert_eq!(p.server.account.as_deref(), Some("alice"));
         assert_eq!(p.own, ["main", "focus"]);
         let e = &p.external["icloud"];
         assert_eq!(e.provider, Provider::Icloud);
@@ -316,7 +316,7 @@ mod tests {
             Declaration::load(&file)
                 .expect("load")
                 .people
-                .contains_key("richc")
+                .contains_key("alice")
         );
     }
 }

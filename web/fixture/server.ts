@@ -33,7 +33,7 @@ function seed() {
     cals.push(c);
     return c;
   };
-  const icloud: Connection = { id: uid(), provider: "icloud", login: "owner@icloud.example", state: "live", state_at: ago(600), state_by: "richc", last_run_at: ago(3) };
+  const icloud: Connection = { id: uid(), provider: "icloud", login: "owner@icloud.example", state: "live", state_at: ago(600), state_by: "alice", last_run_at: ago(3) };
   const fastmail: Connection = { id: uid(), provider: "fastmail", login: "owner@fastmail.example", state: "proposed", state_at: ago(60), state_by: null };
   conns = [icloud, fastmail];
   const ours = [...OWN.map((n) => mk("ours", n, "own")), ...SHARED.map((n) => mk("ours", n, "shared"))];
@@ -108,7 +108,7 @@ async function route(req: Request, url: URL): Promise<Response> {
 
   if (p === "/auth/login") return new Response(null, { status: 302, headers: { Location: "/", "Set-Cookie": "calg_session=fixture; Path=/; HttpOnly" } });
   if (p === "/auth/logout") return new Response(null, { status: 204 });
-  if (p === "/api/me") return Response.json({ person: "richc", connections: conns, calendars: cals, pairs, hold_rule: { max_removals: 10, max_percent: 10 } });
+  if (p === "/api/me") return Response.json({ person: "alice", connections: conns, calendars: cals, pairs, hold_rule: { max_removals: 10, max_percent: 10 } });
   if (p === "/api/activity") {
     const after = url.searchParams.get("after") ?? "", limit = Number(url.searchParams.get("limit") ?? 100);
     return Response.json(rows.filter((r) => r.id > after).slice(-limit));
@@ -198,7 +198,7 @@ function stop(c: Connection) {
   if (c.state !== "stopped") {
     c.state = "stopped";
     c.state_at = new Date().toISOString();
-    c.state_by = "richc";
+    c.state_by = "alice";
     for (const p of pairs) if (p.connection === c.id && p.state === "live") p.state = "stopped";
     stateRow(c, `${c.provider} stopped`);
   }
@@ -219,7 +219,7 @@ function execute(pv: Preview) {
   for (const p of pairs.filter((x) => x.connection === c.id)) if (p.state === "proposed" || p.state === "stopped") p.state = "live";
   c.state = "live";
   c.state_at = c.last_run_at = now;
-  c.state_by = "richc";
+  c.state_by = "alice";
   stateRow(c, `${c.provider} is live`);
   if (pv.first_run) emit({ connection: c.id, op: "summary", direction: null, title: "First import", counts: { add: tot, change: 0, remove: 0 }, from: c.provider, to: "our server" });
   return c;
