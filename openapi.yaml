@@ -1,0 +1,511 @@
+openapi: 3.1.0
+info:
+  title: calg sync API
+  version: 0.1.0
+  summary: Connections to outside calendars, chosen by tick, confirmed, stopped and watched.
+  description: |
+    One signed-in person sees their connections (one per outside account), the calendars on both
+    sides, the pairs between them (the ticks) and the traffic.
+
+    Rules of the contract:
+    - Nothing syncs before the person confirms. Confirm and Resume first return a PREVIEW (what would
+      be added, changed and removed in each direction, which side loses each conflict); only
+      `POST /api/previews/{id}/execute` changes anything.
+    - Stop is immediate and removes nothing anywhere. Resume goes through a preview again.
+    - A pair is live only while its connection is live. A declared pair is locked: it cannot be
+      changed here and carries its `why`.
+    - Directions: `in` is toward our server, `out` is toward the outside account.
+    - Ids are UUID v7 strings, times are RFC 3339 in UTC.
+    - Every error is Problem Details (RFC 9457, `application/problem+json`).
+    - State changes are safe to repeat: repeating a state change with the same result is a 200,
+      never an error.
+    - Writes need the session cookie and an `Origin` header equal to the page origin.
+  license:
+    name: LGPL-3.0-or-later
+    identifier: LGPL-3.0-or-later
+servers:
+  - url: /
+security:
+  - session: []
+tags:
+  - name: auth
+  - name: sync
+paths:
+  /auth/login:
+    get:
+      tags: [auth]
+      operationId: login
+      summary: Start the OIDC sign-in (authorization code with PKCE)
+      security: []
+      responses:
+        "302":
+          description: Redirect to the identity provider.
+          headers:
+            Location: { schema: { type: string } }
+  /auth/callback:
+    get:
+      tags: [auth]
+      operationId: loginCallback
+      summary: Finish the sign-in, set the session cookie, redirect to the page
+      security: []
+      parameters:
+        - { name: code, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+      responses:
+        "302":
+          description: Signed in; the session cookie is set (HttpOnly, Secure, SameSite=Strict).
+          headers:
+            Location: { schema: { type: string } }
+            Set-Cookie: { schema: { type: string } }
+        "403": { $ref: "#/components/responses/Problem" }
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: End the session
+      responses:
+        "204": { description: Signed out. }
+  /api/me:
+    get:
+      tags: [sync]
+      operationId: getMe
+      summary: The signed-in person with connections, calendars and pairs
+      responses:
+        "200":
+          description: Everything the page needs to draw the Connections tab and the grid.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /api/connections/{id}/confirm:
+    post:
+      tags: [sync]
+      operationId: confirmConnection
+      summary: Preview making a proposed connection live (changes nothing)
+      description: |
+        Computes what the first run would do and returns it. The connection stays `proposed`.
+        Nothing is written to either side. The person executes the preview to go live.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The preview.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preview" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/connections/{id}/resume:
+    post:
+      tags: [sync]
+      operationId: resumeConnection
+      summary: Preview resuming a stopped connection (changes nothing)
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The preview of what the next run would do after the pause.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preview" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/connections/{id}/stop:
+    post:
+      tags: [sync]
+      operationId: stopConnection
+      summary: Stop a connection at once
+      description: |
+        State becomes `stopped`. Checked before every batch and every item; a request already in
+        flight completes. Nothing is deleted anywhere. Stopping a stopped connection is a 200.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The connection after the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/stop:
+    post:
+      tags: [sync]
+      operationId: stopAll
+      summary: STOP ALL connections of the signed-in person
+      responses:
+        "200":
+          description: Every connection of the person, now stopped.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /api/pairs:
+    post:
+      tags: [sync]
+      operationId: createPair
+      summary: Tick a cell that has no pair yet
+      description: |
+        Creates a pair of origin `ticked` for one of our calendars and one connection. The outside
+        calendar is matched by name or created at the next confirmed run. Under a live connection the
+        pair goes live at once and an activity row says so; under a proposed one it stays proposed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [connection, ours]
+              additionalProperties: false
+              properties:
+                connection: { $ref: "#/components/schemas/Id" }
+                ours: { $ref: "#/components/schemas/Id" }
+      responses:
+        "201":
+          description: The new pair.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Pair" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/pairs/{id}:
+    put:
+      tags: [sync]
+      operationId: tickPair
+      summary: Tick a pair on or off
+      description: |
+        `enabled: false` makes the pair `off` (nothing is removed). `enabled: true` makes it
+        `proposed` under a proposed connection and `live` under a live one. Refused with a Problem
+        (409, type `declared-pair`) for a declared pair. The origin becomes `ticked`.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: The pair after the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Pair" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/pairs/{id}/review:
+    post:
+      tags: [sync]
+      operationId: reviewPair
+      summary: Preview a held pair (changes nothing)
+      description: |
+        A pair is `held` when a run would remove more on our side than the person's rule allows.
+        The preview shows exactly those removals; executing it lets the pair go on.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The preview.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preview" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/previews/{id}/execute:
+    post:
+      tags: [sync]
+      operationId: executePreview
+      summary: Execute a preview the person has read
+      description: |
+        Re-plans and executes only when the new plan equals the previewed one. Otherwise answers
+        409 with type `preview-changed` and the new preview in the `preview` member. For a preview
+        with `first_run` true the body must carry `winner`.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                winner:
+                  $ref: "#/components/schemas/Side"
+      responses:
+        "200":
+          description: Done. The connection after the change (live, or the pair released from hold).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409":
+          description: The plan changed since the preview, or the connection is no longer in the right state.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ChangedProblem" }
+  /api/activity:
+    get:
+      tags: [sync]
+      operationId: listActivity
+      summary: A page of traffic, newest last
+      parameters:
+        - name: after
+          in: query
+          description: Return rows with an id greater than this one.
+          schema: { $ref: "#/components/schemas/Id" }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: Activity rows in id order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Activity" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /api/stream:
+    get:
+      tags: [sync]
+      operationId: stream
+      summary: Server-Sent Events of activity rows
+      description: |
+        Each event is `data:` one Activity row (the same JSON as `GET /api/activity`) with `id:` set
+        to the row id. A row that changes later (a failing item that updates, a state row) is sent
+        again with the same id and the new content; the client replaces by id. On reconnect the
+        browser sends `Last-Event-ID` and every row after it is replayed. The page never polls.
+      responses:
+        "200":
+          description: An event stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Problem" }
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: calg_session
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Id" }
+  responses:
+    Problem:
+      description: Problem Details (RFC 9457).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Id: { type: string, format: uuid }
+    Time: { type: string, format: date-time }
+    Side:
+      type: string
+      enum: [ours, theirs]
+      description: Which side wins a conflict. `ours` is our server, `theirs` the outside account.
+    Direction:
+      type: string
+      enum: [in, out]
+      description: "`in` reaches our server, `out` reaches the outside account."
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string, description: "A short code or URI, for example `declared-pair`, `preview-changed`, `unauthorized`." }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+    ChangedProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          properties:
+            preview:
+              $ref: "#/components/schemas/Preview"
+    Me:
+      type: object
+      required: [person, connections, calendars, pairs, hold_rule]
+      properties:
+        person: { type: string, description: The user name of the signed-in person. }
+        connections:
+          type: array
+          items: { $ref: "#/components/schemas/Connection" }
+        calendars:
+          type: array
+          description: Our calendars (own first, then shared) and the outside calendars of every connection.
+          items: { $ref: "#/components/schemas/Calendar" }
+        pairs:
+          type: array
+          items: { $ref: "#/components/schemas/Pair" }
+        hold_rule:
+          type: object
+          description: A pair is held when a run would remove more than this on our side.
+          required: [max_removals, max_percent]
+          properties:
+            max_removals: { type: integer, example: 10 }
+            max_percent: { type: integer, example: 10 }
+    Connection:
+      type: object
+      required: [id, provider, login, state, state_at]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        provider:
+          type: string
+          enum: [icloud, fastmail, caldav, google, microsoft]
+        login: { type: string }
+        state:
+          type: string
+          enum: [proposed, live, stopped]
+        state_at: { $ref: "#/components/schemas/Time" }
+        state_by: { type: [string, "null"] }
+        reason: { type: [string, "null"] }
+        last_run_at:
+          type: [string, "null"]
+          format: date-time
+          description: Time of the last run that ended without error.
+        last_run_error:
+          type: [string, "null"]
+          description: The reason when the last run failed.
+    Calendar:
+      type: object
+      required: [id, side, name, kind]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        side: { $ref: "#/components/schemas/Side" }
+        connection:
+          oneOf: [{ $ref: "#/components/schemas/Id" }, { type: "null" }]
+          description: Null for our calendars.
+        name: { type: string }
+        kind:
+          type: string
+          enum: [own, shared, external]
+        planned:
+          type: boolean
+          default: false
+          description: True while the calendar does not exist yet and would be created by the first confirmed run.
+    Pair:
+      type: object
+      required: [id, connection, ours, theirs, direction, origin, state]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        connection: { $ref: "#/components/schemas/Id" }
+        ours: { $ref: "#/components/schemas/Id" }
+        theirs:
+          oneOf: [{ $ref: "#/components/schemas/Id" }, { type: "null" }]
+          description: Null while the outside calendar is still to be created.
+        direction:
+          type: string
+          enum: [both]
+          description: Both ways. One-way modes come later.
+        origin:
+          type: string
+          enum: [proposed, ticked, declared]
+        state:
+          type: string
+          enum: [proposed, live, stopped, held, "off"]
+        why:
+          type: [string, "null"]
+          description: Why a declared pair exists. Only for origin `declared`.
+        reason:
+          type: [string, "null"]
+          description: Why the pair is held or stopped.
+        last_run_at: { type: [string, "null"], format: date-time }
+    Preview:
+      type: object
+      required: [id, connection, intent, first_run, expires_at, pairs]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        connection: { $ref: "#/components/schemas/Id" }
+        intent:
+          type: string
+          enum: [confirm, resume, review]
+        first_run:
+          type: boolean
+          description: True when no run has happened yet; the execute call must then name the winner of conflicts.
+        expires_at: { $ref: "#/components/schemas/Time" }
+        pairs:
+          type: array
+          items: { $ref: "#/components/schemas/PairPreview" }
+    PairPreview:
+      type: object
+      required: [pair, ours_name, theirs_name, in, out]
+      properties:
+        pair: { $ref: "#/components/schemas/Id" }
+        ours_name: { type: string }
+        theirs_name: { type: string }
+        held: { type: boolean, default: false }
+        held_reason: { type: [string, "null"] }
+        in: { $ref: "#/components/schemas/Counts" }
+        out: { $ref: "#/components/schemas/Counts" }
+        items:
+          type: array
+          description: Titles behind the counts, at most 50 per pair.
+          items: { $ref: "#/components/schemas/PreviewItem" }
+        truncated: { type: boolean, default: false }
+        conflicts:
+          type: array
+          items: { $ref: "#/components/schemas/Conflict" }
+    Counts:
+      type: object
+      required: [add, change, remove]
+      properties:
+        add: { type: integer, minimum: 0 }
+        change: { type: integer, minimum: 0 }
+        remove: { type: integer, minimum: 0 }
+    PreviewItem:
+      type: object
+      required: [direction, op, title]
+      properties:
+        direction: { $ref: "#/components/schemas/Direction" }
+        op: { type: string, enum: [add, change, remove] }
+        title: { type: string }
+    Conflict:
+      type: object
+      required: [title, loser]
+      properties:
+        title: { type: string }
+        loser: { $ref: "#/components/schemas/Side" }
+        loser_text:
+          type: string
+          description: What the losing copy said, so nothing is lost silently.
+    Activity:
+      type: object
+      required: [id, at, connection, direction, op, title, ok]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        at: { $ref: "#/components/schemas/Time" }
+        updated_at: { $ref: "#/components/schemas/Time" }
+        connection: { $ref: "#/components/schemas/Id" }
+        pair:
+          oneOf: [{ $ref: "#/components/schemas/Id" }, { type: "null" }]
+        direction:
+          oneOf: [{ $ref: "#/components/schemas/Direction" }, { type: "null" }]
+        op:
+          type: string
+          enum: [add, change, remove, conflict, error, summary, state]
+          description: |
+            `summary` is one row per run for a bulk change, with `counts` (the first import).
+            `state` records a change of a connection or pair; the page reloads `/api/me` on it.
+        title: { type: string }
+        from: { type: [string, "null"], description: Calendar the item came from. }
+        to: { type: [string, "null"], description: Calendar the item went to. }
+        ok: { type: boolean }
+        detail:
+          type: [string, "null"]
+          description: The reason when `ok` is false, or the losing text of a conflict.
+        uid: { type: [string, "null"] }
+        run: { type: [string, "null"] }
+        counts:
+          oneOf: [{ $ref: "#/components/schemas/Counts" }, { type: "null" }]

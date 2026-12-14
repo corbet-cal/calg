@@ -1,0 +1,22 @@
+{
+  "name": "calg-page",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "fixture": "bun fixture/server.ts",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vite build && playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1",
+    "@sveltejs/vite-plugin-svelte": "^7",
+    "@tsconfig/svelte": "^5",
+    "svelte": "^5",
+    "svelte-check": "^4",
+    "typescript": "^5",
+    "vite": "^8"
+  }
+}
