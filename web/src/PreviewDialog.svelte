@@ -50,20 +50,21 @@
                 </details>
               {/if}
               {#each x.conflicts ?? [] as c}
-                <div class="warn small">conflict: {c.title}. The {c.loser === "ours" ? "server's" : "outside"} copy loses{#if c.loser_text}
-                    (it said: {c.loser_text}){/if}.</div>
+                <div class="warn small">
+                  conflict: {c.title}. The {c.loser === "ours" ? "server's" : "outside"} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
+                </div>
               {/each}
             </td>
-            <td>{counts(x.in)}</td>
-            <td>{counts(x.out)}</td>
+            <td class="nowrap">{counts(x.in)}</td>
+            <td class="nowrap">{counts(x.out)}</td>
           </tr>
         {/each}
       </tbody>
       <tfoot>
         <tr>
           <th>Total</th>
-          <th>{counts({ add: total((x) => x.in.add), change: total((x) => x.in.change), remove: total((x) => x.in.remove) })}</th>
-          <th>{counts({ add: total((x) => x.out.add), change: total((x) => x.out.change), remove: total((x) => x.out.remove) })}</th>
+          <th class="nowrap">{counts({ add: total((x) => x.in.add), change: total((x) => x.in.change), remove: total((x) => x.in.remove) })}</th>
+          <th class="nowrap">{counts({ add: total((x) => x.out.add), change: total((x) => x.out.change), remove: total((x) => x.out.remove) })}</th>
         </tr>
       </tfoot>
     </table>

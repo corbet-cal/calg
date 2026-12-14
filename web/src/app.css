@@ -71,3 +71,5 @@ dialog { width: min(46rem, 94vw); border: 1px solid var(--line); border-radius: 
 dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog h2 { margin-top: 0; }
 fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 1rem 0; display: grid; gap: .4rem; }
+.nowrap { white-space: nowrap; }
+dialog .actions { position: sticky; bottom: -1.2rem; background: var(--card); padding: .6rem 0; }

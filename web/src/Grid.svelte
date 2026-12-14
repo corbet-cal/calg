@@ -70,7 +70,8 @@
                   <rect x="2" y="5" width="8" height="6" rx="1" /><path d="M4 5V3.5a2 2 0 0 1 4 0V5" />
                 </svg>
               {/if}
-              {#if on && theirs && theirs !== cal.name}<div class="muted small">{theirs}</div>{/if}
+              {#if on && p?.theirs === null}<div class="muted small">new calendar</div>
+              {:else if on && theirs && theirs.toLowerCase() !== cal.name}<div class="muted small">{theirs}</div>{/if}
               {#if p?.state === "held"}
                 <div class="warn small">held: {p.reason}</div>
                 <button class="small" onclick={() => preview.open(`/api/pairs/${p.id}/review`)}>Review</button>

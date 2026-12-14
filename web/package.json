@@ -8,7 +8,7 @@
     "fixture": "bun fixture/server.ts",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "playwright test"
+    "test": "vite build && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1",
