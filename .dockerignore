@@ -1,0 +1,5 @@
+.git
+target
+web/node_modules
+web/dist
+tests
