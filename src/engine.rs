@@ -15,6 +15,7 @@ use std::{
 
 use call::id::{ConnectionId, PairId};
 use call::slots::g::{Op, Planned};
+use serde::{Deserialize, Serialize};
 
 /// A secret that never prints.
 #[derive(Clone)]
@@ -103,7 +104,7 @@ pub struct Run {
 }
 
 /// What one pair's batch would do.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PairPlan {
     pub pair: Option<PairId>,
     pub ops: Vec<Planned>,
@@ -117,7 +118,7 @@ pub struct PairPlan {
 }
 
 /// Why a pair did nothing this time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Block {
     /// A calendar was emptied on one side; nothing was applied (the person decides, `held`).
     Emptied(String),

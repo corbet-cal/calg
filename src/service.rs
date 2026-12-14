@@ -34,7 +34,7 @@ use crate::engine::{
     Block, Decision, Endpoints, Engine, EngineError, Fault, Gate, Outcome, PairPlan, PairReport,
     PairRun, Run, Winner,
 };
-use crate::record::{ConnRow, NewConnection, NewPair, PairRow, Record};
+use crate::record::{ConnRow, NewConnection, NewPair, PairRow, PreviewRow, Record};
 use crate::view::{CalView, ConnView, HoldRule, MeView, PairView, PreviewView, pair_preview};
 
 /// A refusal, with the short name the API shows as the problem type and, for a changed plan, the new preview.
@@ -158,9 +158,48 @@ struct Prev {
     connection: ConnectionId,
     intent: Intent,
     first_run: bool,
-    expires: std::time::Instant,
     expires_at: SystemTime,
     plans: Vec<PairPlan>,
+}
+
+impl Prev {
+    /// The record's row of this preview.
+    fn row(&self) -> Out<PreviewRow> {
+        Ok(PreviewRow {
+            id: self.id,
+            person: self.person,
+            connection: self.connection,
+            intent: self.intent.word().into(),
+            first_run: self.first_run,
+            expires_at: self.expires_at,
+            plans: serde_json::to_string(&self.plans)
+                .map_err(|e| Refusal::unavailable(format!("a preview cannot be kept: {e}")))?,
+        })
+    }
+
+    fn from_row(r: PreviewRow) -> Out<Prev> {
+        let intent = match r.intent.as_str() {
+            "confirm" => Intent::Confirm,
+            "resume" => Intent::Resume,
+            "review" => Intent::Review,
+            other => {
+                return Err(Refusal::unavailable(format!(
+                    "the record holds a preview of kind {other:?}"
+                ))
+                .into());
+            }
+        };
+        Ok(Prev {
+            id: r.id,
+            person: r.person,
+            connection: r.connection,
+            intent,
+            first_run: r.first_run,
+            expires_at: r.expires_at,
+            plans: serde_json::from_str(&r.plans)
+                .map_err(|e| Refusal::unavailable(format!("a kept preview is unreadable: {e}")))?,
+        })
+    }
 }
 
 /// Per connection: one run at a time, and the flag of the run in flight (D9).
@@ -177,7 +216,6 @@ struct Inner<E, W> {
     wiring: W,
     settings: Settings,
     ctls: Mutex<HashMap<ConnectionId, Arc<Ctl>>>,
-    previews: Mutex<HashMap<PreviewId, Prev>>,
     hub: broadcast::Sender<ActRow>,
     envelopes: Mutex<Vec<Envelope>>,
     shutdown: AtomicBool,
@@ -309,7 +347,6 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 wiring,
                 settings,
                 ctls: Mutex::new(HashMap::new()),
-                previews: Mutex::new(HashMap::new()),
                 hub,
                 envelopes: Mutex::new(Vec::new()),
                 shutdown: AtomicBool::new(false),
@@ -641,17 +678,11 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             connection: conn.id,
             intent,
             first_run,
-            expires: std::time::Instant::now() + ttl,
             expires_at: SystemTime::now() + ttl,
             plans,
         };
-        {
-            let mut m = self.inner.previews.lock().expect("lock");
-            m.retain(|_, p| p.expires > std::time::Instant::now());
-            // one open preview of a kind per connection: a new one replaces the old
-            m.retain(|_, p| !(p.connection == prev.connection && p.intent == prev.intent));
-            m.insert(prev.id, prev.clone());
-        }
+        // one open preview of a kind per connection: a new one replaces the old
+        self.inner.rec.preview_put(&prev.row()?).await?;
         Ok((prev, pairs))
     }
 
@@ -723,12 +754,8 @@ impl<E: Engine, W: Wiring> Service<E, W> {
     }
 
     /// Voids every preview of a connection (a stop does, D9).
-    fn void(&self, connection: &ConnectionId) {
-        self.inner
-            .previews
-            .lock()
-            .expect("lock")
-            .retain(|_, p| p.connection != *connection);
+    async fn void(&self, connection: &ConnectionId) -> Out<()> {
+        Ok(self.inner.rec.previews_delete_of(connection).await?)
     }
 
     // ---- execute a preview --------------------------------------------------------------------
@@ -741,16 +768,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         preview: &PreviewId,
         winner: Option<Winner>,
     ) -> Out<(ConnRow, RunResult)> {
-        let prev = {
-            let mut m = self.inner.previews.lock().expect("lock");
-            match m.get(preview).cloned() {
-                Some(p) if p.expires > std::time::Instant::now() => p,
-                Some(_) => {
-                    m.remove(preview);
-                    return Err(Refusal::not_found(format!("preview {preview} has expired")).into());
-                }
-                None => return Err(Refusal::not_found(format!("preview {preview}")).into()),
-            }
+        // an expired preview is gone from the record: it is simply not found
+        let prev = match self.inner.rec.preview_get(preview).await? {
+            Some(row) => Prev::from_row(row)?,
+            None => return Err(Refusal::not_found(format!("preview {preview}")).into()),
         };
         if let Some(p) = scope
             && *p != prev.person
@@ -767,13 +788,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let ctl = self.ctl(&prev.connection);
         let _turn = ctl.run.lock().await;
         // a stop while this waited voided the preview
-        if !self
-            .inner
-            .previews
-            .lock()
-            .expect("lock")
-            .contains_key(preview)
-        {
+        if self.inner.rec.preview_get(preview).await?.is_none() {
             return Err(Refusal::not_found(format!("preview {preview}")).into());
         }
         let flag = Arc::new(AtomicBool::new(false));
@@ -788,7 +803,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             Intent::Review => conn.state == ConnectionState::Live,
         };
         if !fits {
-            self.inner.previews.lock().expect("lock").remove(preview);
+            self.inner.rec.preview_delete(preview).await?;
             return Err(Refusal::conflict(
                 "the connection is no longer in the state the preview was made for",
             )
@@ -818,7 +833,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     .is_some_and(|b| shape(a) == shape(b))
             });
         if !same {
-            self.inner.previews.lock().expect("lock").remove(preview);
+            self.inner.rec.preview_delete(preview).await?;
             drop(_turn);
             let (np, np_pairs) = self
                 .make_preview(
@@ -837,7 +852,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         }
 
         // the person said yes: the states follow, then the run
-        self.inner.previews.lock().expect("lock").remove(preview);
+        self.inner.rec.preview_delete(preview).await?;
         let by = who(cx);
         if conn.state != ConnectionState::Live {
             self.inner
@@ -1289,7 +1304,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             )
             .await?;
         }
-        self.void(connection);
+        self.void(connection).await?;
         if let Some(flag) = self.ctl(connection).current.lock().expect("lock").as_ref() {
             flag.store(true, Ordering::SeqCst);
         }

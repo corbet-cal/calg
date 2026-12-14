@@ -271,7 +271,7 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
     let origin = cfg.public_url.trim_end_matches('/').to_owned();
     let app = http::router(App {
         svc: svc.clone(),
-        auth: Arc::new(Auth::new(oidc)),
+        auth: Arc::new(Auth::new(oidc, svc.record().clone())),
         origin,
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen)

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use call::convention::agent::Refusal;
 use call::convention::external::External;
 use call::convention::id::AnyId;
-use call::id::{CalendarId, ConnectionId, PairId, PersonId};
+use call::id::{CalendarId, ConnectionId, PairId, PersonId, PreviewId};
 use call::slots::g::{Connection, ConnectionState, Direction, Origin, Pair, PairState, Provider};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde::{Serialize, de::DeserializeOwned};
@@ -271,8 +271,33 @@ fn cal_row(r: &Row) -> Res<CalRow> {
 }
 
 /// The migrations, in order. Each runs once, in a transaction, under an advisory lock.
-const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_record", include_str!("../migrations/0001_record.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_record", include_str!("../migrations/0001_record.sql")),
+    (
+        "0002_sessions",
+        include_str!("../migrations/0002_sessions.sql"),
+    ),
+];
+
+/// A signed-in person's session (the cookie's hash is the key).
+#[derive(Clone, Debug)]
+pub struct SessionRow {
+    pub person: PersonId,
+    pub name: String,
+}
+
+/// An open preview as the record keeps it.
+#[derive(Clone, Debug)]
+pub struct PreviewRow {
+    pub id: PreviewId,
+    pub person: PersonId,
+    pub connection: ConnectionId,
+    pub intent: String,
+    pub first_run: bool,
+    pub expires_at: SystemTime,
+    /// The plan, as JSON.
+    pub plans: String,
+}
 
 /// What a new pair is made of.
 pub struct NewPair {
@@ -763,6 +788,136 @@ impl Record {
         tx.commit().await.map_err(db_err)?;
         drop(c);
         self.pair(&id).await
+    }
+
+    // ---- sessions and previews (restart-safe) -----------------------------------------------------
+
+    /// Opens a session for the hash of a cookie value; expired sessions are dropped on the way.
+    pub async fn session_open(
+        &self,
+        token_hash: &str,
+        person: &PersonId,
+        name: &str,
+        ttl_secs: u64,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute("DELETE FROM session WHERE expires_at <= now()", &[])
+            .await
+            .map_err(db_err)?;
+        c.execute(
+            "INSERT INTO session (token_hash, person, name, expires_at) \
+             VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
+            &[&token_hash, &pid(*person), &name, &(ttl_secs as f64)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The live session behind a cookie hash.
+    pub async fn session_get(&self, token_hash: &str) -> Res<Option<SessionRow>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT person, name FROM session WHERE token_hash = $1 AND expires_at > now()",
+                &[&token_hash],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| {
+            let p: Pid = r.get(0);
+            SessionRow {
+                person: p.0.into(),
+                name: r.get(1),
+            }
+        }))
+    }
+
+    pub async fn session_close(&self, token_hash: &str) -> Res<()> {
+        let c = self.client().await?;
+        c.execute("DELETE FROM session WHERE token_hash = $1", &[&token_hash])
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Keeps a new preview; expired ones and an older one of the same connection and kind go.
+    pub async fn preview_put(&self, p: &PreviewRow) -> Res<()> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        tx.execute("DELETE FROM preview WHERE expires_at <= now()", &[])
+            .await
+            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM preview WHERE connection = $1 AND intent = $2",
+            &[&pid(p.connection), &p.intent],
+        )
+        .await
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO preview (id, person, connection, intent, first_run, expires_at, plans) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &pid(p.id),
+                &pid(p.person),
+                &pid(p.connection),
+                &p.intent,
+                &p.first_run,
+                &p.expires_at,
+                &p.plans,
+            ],
+        )
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    /// An open preview; one that has expired is not returned (and goes).
+    pub async fn preview_get(&self, id: &PreviewId) -> Res<Option<PreviewRow>> {
+        let c = self.client().await?;
+        c.execute("DELETE FROM preview WHERE expires_at <= now()", &[])
+            .await
+            .map_err(db_err)?;
+        let row = c
+            .query_opt(
+                "SELECT person, connection, intent, first_run, expires_at, plans FROM preview WHERE id = $1",
+                &[&pid(*id)],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| {
+            let person: Pid = r.get(0);
+            let connection: Pid = r.get(1);
+            PreviewRow {
+                id: *id,
+                person: person.0.into(),
+                connection: connection.0.into(),
+                intent: r.get(2),
+                first_run: r.get(3),
+                expires_at: r.get(4),
+                plans: r.get(5),
+            }
+        }))
+    }
+
+    pub async fn preview_delete(&self, id: &PreviewId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute("DELETE FROM preview WHERE id = $1", &[&pid(*id)])
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Voids every preview of a connection (a stop does).
+    pub async fn previews_delete_of(&self, connection: &ConnectionId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "DELETE FROM preview WHERE connection = $1",
+            &[&pid(*connection)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn set_pair_state(

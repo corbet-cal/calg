@@ -120,10 +120,13 @@ fn cookie_of(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The signed-in person, or 401.
-fn who<E, W>(app: &App<E, W>, headers: &HeaderMap) -> Result<Session, Problem> {
-    cookie_of(headers)
-        .and_then(|t| app.auth.session(&t))
-        .ok_or_else(|| problem("unauthorized", Code::NotAllowed, "sign in first"))
+async fn who<E, W>(app: &App<E, W>, headers: &HeaderMap) -> Result<Session, Problem> {
+    let token = cookie_of(headers);
+    let session = match &token {
+        Some(t) => app.auth.session(t).await,
+        None => None,
+    };
+    session.ok_or_else(|| problem("unauthorized", Code::NotAllowed, "sign in first"))
 }
 
 /// A write needs an `Origin` equal to the page's (the cookie is SameSite=Strict as well).
@@ -144,8 +147,8 @@ fn same_origin<E, W>(app: &App<E, W>, headers: &HeaderMap) -> Result<(), Problem
 }
 
 /// Signed in, and for a write also from the right origin.
-fn gate<E, W>(app: &App<E, W>, headers: &HeaderMap, write: bool) -> Result<Session, Problem> {
-    let s = who(app, headers)?;
+async fn gate<E, W>(app: &App<E, W>, headers: &HeaderMap, write: bool) -> Result<Session, Problem> {
+    let s = who(app, headers).await?;
     if write {
         same_origin(app, headers)?;
     }
@@ -250,7 +253,11 @@ async fn callback<E: Engine, W: Wiring>(
                 "this person is not known here",
             )
         })?;
-    let token = app.auth.open_session(person, &name);
+    let token = app
+        .auth
+        .open_session(person, &name)
+        .await
+        .map_err(|e| problem("unavailable", Code::Unavailable, &e))?;
     let mut r = Redirect::to("/").into_response();
     r.headers_mut().insert(
         header::SET_COOKIE,
@@ -269,7 +276,7 @@ async fn logout<E: Engine, W: Wiring>(
 ) -> Result<Response, Problem> {
     same_origin(&app, &headers)?;
     if let Some(t) = cookie_of(&headers) {
-        app.auth.logout(&t);
+        app.auth.logout(&t).await;
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(
@@ -288,7 +295,7 @@ async fn me<E: Engine, W: Wiring>(
     State(app): State<Shared<E, W>>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, false)?;
+    let s = gate(&app, &headers, false).await?;
     Ok(Json(app.svc.me(&s.person).await?).into_response())
 }
 
@@ -297,7 +304,7 @@ async fn confirm<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Path(cid): Path<String>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let c: ConnectionId = id(&cid)?;
     let p = app
         .svc
@@ -311,7 +318,7 @@ async fn resume<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Path(cid): Path<String>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let c: ConnectionId = id(&cid)?;
     let p = app
         .svc
@@ -325,7 +332,7 @@ async fn review<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Path(pid): Path<String>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let p: PairId = id(&pid)?;
     let row = app.svc.record().pair(&p).await?;
     if row.person != s.person {
@@ -343,7 +350,7 @@ async fn stop<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Path(cid): Path<String>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let c: ConnectionId = id(&cid)?;
     let row = app.svc.stop(&cx_of(&s), Some(&s.person), &c).await?;
     Ok(Json(ConnView::of(&row)).into_response())
@@ -353,7 +360,7 @@ async fn stop_all<E: Engine, W: Wiring>(
     State(app): State<Shared<E, W>>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let rows = app.svc.stop_all(&cx_of(&s), &s.person).await?;
     Ok(Json(rows.iter().map(ConnView::of).collect::<Vec<_>>()).into_response())
 }
@@ -370,7 +377,7 @@ async fn create_pair<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Json(b): Json<NewPair>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let c: ConnectionId = id(&b.connection)?;
     let o: CalendarId = id(&b.ours)?;
     let row = app.svc.create_pair(&cx_of(&s), &s.person, &c, &o).await?;
@@ -399,7 +406,7 @@ async fn tick<E: Engine, W: Wiring>(
     Path(pid): Path<String>,
     Json(b): Json<Tick>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let p: PairId = id(&pid)?;
     let d = if b.enabled {
         Direction::Both
@@ -430,7 +437,7 @@ async fn execute<E: Engine, W: Wiring>(
     Path(pid): Path<String>,
     body: Option<Json<Execute>>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, true)?;
+    let s = gate(&app, &headers, true).await?;
     let p: PreviewId = id(&pid)?;
     let winner = match body.and_then(|b| b.0.winner).as_deref() {
         None => None,
@@ -468,7 +475,7 @@ async fn activity<E: Engine, W: Wiring>(
     headers: HeaderMap,
     Query(q): Query<ActivityQuery>,
 ) -> Result<Response, Problem> {
-    let s = gate(&app, &headers, false)?;
+    let s = gate(&app, &headers, false).await?;
     let after: Option<ActivityId> = q.after.as_deref().map(id).transpose()?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let rows = app
@@ -489,7 +496,7 @@ async fn stream_rows<E: Engine, W: Wiring>(
     State(app): State<Shared<E, W>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Problem> {
-    let s = gate(&app, &headers, false)?;
+    let s = gate(&app, &headers, false).await?;
     // subscribe BEFORE the replay: a row written in between arrives twice at worst, never not at all
     let rx = app.svc.subscribe();
     let after: Option<ActivityId> = headers

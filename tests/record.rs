@@ -62,7 +62,7 @@ async fn migrations_run_once_and_a_second_start_changes_nothing() {
         .await
         .expect("count")
         .get(0);
-    assert_eq!(n, 1);
+    assert_eq!(n, 2, "0001_record and 0002_sessions, each once");
 }
 
 #[tokio::test]

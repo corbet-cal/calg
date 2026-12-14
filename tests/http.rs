@@ -123,11 +123,14 @@ async fn world(db: &str) -> World {
         .await
         .expect("bind");
     let base = format!("http://{}", l.local_addr().expect("addr"));
-    let auth = Auth::new(Some(Oidc {
-        issuer: idp.clone(),
-        client_id: "calg-page".into(),
-        public_url: base.clone(),
-    }))
+    let auth = Auth::new(
+        Some(Oidc {
+            issuer: idp.clone(),
+            client_id: "calg-page".into(),
+            public_url: base.clone(),
+        }),
+        rec.clone(),
+    )
     // a key set is read again at once for an unknown kid, so a rotation shows in the test
     .keys_reread(Duration::ZERO);
     let app = http::router(App {
@@ -764,4 +767,165 @@ async fn sign_in_checks_the_signature_and_every_claim() {
     w.provider.keys(rsa.clone(), vec![rsa2.clone()]);
     let r = callback_reply(&w).await;
     assert_eq!(r.status, 403, "a retired key: {}", r.body);
+}
+
+/// A restart of the service: a new process would hold nothing in memory, so a second service, a second sign-in
+/// handler and a second database pool are made over the same database. Returns its address and its engine.
+async fn restart(w: &World, db: &str) -> (String, Arc<Scripted>) {
+    let rec = Record::connect(&w._pg.conninfo(db)).expect("connect again");
+    let engine = Arc::new(Scripted::default());
+    let svc = Service::new(
+        rec.clone(),
+        engine.clone(),
+        NoServers,
+        Settings {
+            timers: false,
+            ..Settings::default()
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", l.local_addr().expect("addr"));
+    let auth = Auth::new(
+        Some(Oidc {
+            issuer: w.idp.clone(),
+            client_id: "calg-page".into(),
+            public_url: base.clone(),
+        }),
+        rec,
+    );
+    let app = http::router(App {
+        svc,
+        auth: Arc::new(auth),
+        origin: base.clone(),
+    });
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (base, engine)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_session_and_the_open_preview() {
+    let w = world("http_restart").await;
+    let alice = w.rec.person("alice").await.expect("person");
+    w.rec
+        .add_our_calendar(&alice, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("calendar");
+    let ours = w.rec.our_calendars(&alice).await.expect("ours");
+    let conn = w
+        .svc
+        .propose(
+            &cx("r1"),
+            &alice,
+            Provider::Icloud,
+            "alice@icloud.example",
+            Some(External::new("file", "secret", "alice-icloud").expect("ext")),
+            vec![Candidate {
+                ours: ours[0].id,
+                theirs: External::new("caldav", "calendar", "/theirs/work/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let cookie = sign_in(&w).await;
+    let me = call(
+        "GET",
+        format!("{}/api/me", w.base),
+        h(&cookie, &w.base),
+        None,
+    )
+    .await;
+    let pair = me.json()["pairs"][0]["id"]
+        .as_str()
+        .expect("pair")
+        .to_owned();
+    let ops = vec![plan(&pair, "u1", Flow::In, Op::Add, "Dentist")];
+    w.engine.seed(&conn.id, ops.clone());
+    let r = call(
+        "POST",
+        format!("{}/api/connections/{}/confirm", w.base, conn.id),
+        h(&cookie, &w.base),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let preview = r.json()["id"].as_str().expect("id").to_owned();
+
+    // the service restarts: nothing is left in memory
+    let (base2, engine2) = restart(&w, "http_restart").await;
+    engine2.seed(&conn.id, ops);
+
+    // the session survives
+    let me = call("GET", format!("{base2}/api/me"), h(&cookie, &base2), None).await;
+    assert_eq!(
+        me.status, 200,
+        "the session survives a restart: {}",
+        me.body
+    );
+    assert_eq!(me.json()["person"], "alice");
+    // the cookie value itself is not in the record
+    let raw = cookie.split_once('=').expect("cookie").1;
+    let stored: i64 = w
+        .rec
+        .client()
+        .await
+        .expect("client")
+        .query_one(
+            "SELECT count(*) FROM session WHERE token_hash = $1 OR name = $1",
+            &[&raw],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(stored, 0, "the record keeps a hash, not the cookie");
+
+    // the open preview survives: it executes on the new service
+    let r = call(
+        "POST",
+        format!("{base2}/api/previews/{preview}/execute"),
+        h(&cookie, &base2),
+        Some(json!({"winner": "ours"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "the preview survives a restart: {}", r.body);
+    assert_eq!(r.json()["state"], "live");
+    assert_eq!(engine2.executed().len(), 1, "it ran on the new service");
+
+    // a preview is used once; a session ends with the logout, for every service on the record
+    let r = call(
+        "POST",
+        format!("{base2}/api/previews/{preview}/execute"),
+        h(&cookie, &base2),
+        Some(json!({"winner": "ours"})),
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    let r = call(
+        "POST",
+        format!("{base2}/auth/logout"),
+        h(&cookie, &base2),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 204);
+    let r = call(
+        "GET",
+        format!("{}/api/me", w.base),
+        h(&cookie, &w.base),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "logged out on one, signed out on all");
+
+    // time limits: a session and a preview past their time are not there
+    let c = w.rec.client().await.expect("client");
+    c.execute(
+        "INSERT INTO session (token_hash, person, name, expires_at) \
+         SELECT 'old', id, 'alice', now() - interval '1 second' FROM person LIMIT 1",
+        &[],
+    )
+    .await
+    .expect("old session");
+    assert!(w.rec.session_get("old").await.expect("get").is_none());
 }

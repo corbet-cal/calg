@@ -1,6 +1,9 @@
 //! Sign-in (D2, S3): OIDC authorization code with PKCE, as a public client. There is no client secret and no
 //! password route. The person is the `preferred_username` of the identity provider (the LLDAP user name); the
-//! page's session is a random token in a cookie (HttpOnly, Secure, SameSite=Strict) held in memory.
+//! page's session is a random token in a cookie (HttpOnly, Secure, SameSite=Strict); the record keeps the
+//! session under the token's hash, so a restart of the service signs nobody out. Only a sign-in in progress
+//! (its PKCE verifier and nonce, ten minutes) lives in memory: a restart in the middle of one means signing in
+//! again.
 //!
 //! The ID token is verified in full (OpenID Connect Core 3.1.3.7): its signature against the provider's JWKS
 //! (read from the discovery document, read again once when the token names a key the cached set lacks), then
@@ -11,6 +14,8 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use crate::record::Record;
 
 use call::id::PersonId;
 use sha2::{Digest, Sha256};
@@ -43,7 +48,6 @@ struct Provider {
 pub struct Session {
     pub person: PersonId,
     pub name: String,
-    expires: Instant,
 }
 
 struct Pending {
@@ -55,7 +59,7 @@ struct Pending {
 pub struct Auth {
     oidc: Option<Oidc>,
     provider: Mutex<Option<Provider>>,
-    sessions: Mutex<HashMap<String, Session>>,
+    rec: Record,
     pending: Mutex<HashMap<String, Pending>>,
     /// The provider's keys and when they were read.
     keys: Mutex<Option<(Vec<jwt::Key>, Instant)>>,
@@ -90,11 +94,11 @@ fn now_secs() -> u64 {
 }
 
 impl Auth {
-    pub fn new(oidc: Option<Oidc>) -> Auth {
+    pub fn new(oidc: Option<Oidc>, rec: Record) -> Auth {
         Auth {
             oidc,
             provider: Mutex::new(None),
-            sessions: Mutex::new(HashMap::new()),
+            rec,
             pending: Mutex::new(HashMap::new()),
             keys: Mutex::new(None),
             ttl: Duration::from_secs(8 * 3600),
@@ -112,41 +116,23 @@ impl Auth {
         self.oidc.is_some()
     }
 
-    /// The session behind a cookie value.
-    pub fn session(&self, token: &str) -> Option<Session> {
-        let mut m = self.sessions.lock().expect("lock");
-        match m.get(token) {
-            Some(s) if s.expires > Instant::now() => Some(s.clone()),
-            Some(_) => {
-                m.remove(token);
-                None
-            }
-            None => None,
-        }
+    /// The session behind a cookie value (the record holds it under the value's hash).
+    pub async fn session(&self, token: &str) -> Option<Session> {
+        // a record that cannot be read signs nobody in
+        let row = self.rec.session_get(&hash(token)).await.ok()??;
+        Some(Session {
+            person: row.person,
+            name: row.name,
+        })
     }
 
     /// Signs a person in without the identity provider: for tests and for nothing else (no route calls it).
-    pub fn login_as(&self, person: PersonId, name: &str) -> String {
-        self.open(person, name)
+    pub async fn login_as(&self, person: PersonId, name: &str) -> Result<String, String> {
+        self.open_session(person, name).await
     }
 
-    fn open(&self, person: PersonId, name: &str) -> String {
-        let token = random_token(32);
-        let mut m = self.sessions.lock().expect("lock");
-        m.retain(|_, s| s.expires > Instant::now());
-        m.insert(
-            token.clone(),
-            Session {
-                person,
-                name: name.to_owned(),
-                expires: Instant::now() + self.ttl,
-            },
-        );
-        token
-    }
-
-    pub fn logout(&self, token: &str) {
-        self.sessions.lock().expect("lock").remove(token);
+    pub async fn logout(&self, token: &str) {
+        let _ = self.rec.session_close(&hash(token)).await;
     }
 
     pub fn max_age(&self) -> u64 {
@@ -325,8 +311,18 @@ impl Auth {
         Ok(got)
     }
 
-    /// A session for a user name the record knows.
-    pub fn open_session(&self, person: PersonId, name: &str) -> String {
-        self.open(person, name)
+    /// A session for a user name the record knows; returns the cookie value.
+    pub async fn open_session(&self, person: PersonId, name: &str) -> Result<String, String> {
+        let token = random_token(32);
+        self.rec
+            .session_open(&hash(&token), &person, name, self.ttl.as_secs())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(token)
     }
+}
+
+/// What the record keeps of a cookie value: never the value itself.
+fn hash(token: &str) -> String {
+    b64::encode_url(&Sha256::digest(token.as_bytes()))
 }
