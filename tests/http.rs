@@ -1,23 +1,16 @@
 //! The page's API over real HTTP, on a real PostgreSQL and the scripted engine, with a small identity provider of
 //! our own for the sign-in (authorization code with PKCE, public client).
 
+mod idp;
 mod pg;
 
 use std::{
-    collections::HashMap,
     io::{BufRead, BufReader},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
-use axum::{
-    Form, Json, Router,
-    extract::{Query, State},
-    response::Redirect,
-    routing::{get, post},
-};
 use calg::auth::{Auth, Oidc};
-use calg::b64;
 use calg::engine::Scripted;
 use calg::http::{self, App};
 use calg::record::Record;
@@ -27,7 +20,6 @@ use call::convention::envelope::{Actor, Cause};
 use call::convention::external::External;
 use call::slots::g::{Candidate, Flow, Op, Planned, Provider};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 fn cx(key: &str) -> Context {
     let o = External::new("test", "http", key).expect("external");
@@ -37,94 +29,6 @@ fn cx(key: &str) -> Context {
         run: None,
         key: call::convention::agent::IdempotencyKey::new(key).expect("key"),
     }
-}
-
-// ---- a minimal identity provider ---------------------------------------------------------------
-
-/// (challenge, nonce, client) of a code that was handed out.
-type Granted = (String, String, String);
-
-#[derive(Clone)]
-struct Idp {
-    base: String,
-    codes: Arc<Mutex<HashMap<String, Granted>>>,
-    user: String,
-}
-
-async fn idp_config(State(s): State<Idp>) -> Json<Value> {
-    Json(json!({
-        "issuer": s.base,
-        "authorization_endpoint": format!("{}/authorize", s.base),
-        "token_endpoint": format!("{}/token", s.base),
-    }))
-}
-
-async fn idp_authorize(State(s): State<Idp>, Query(q): Query<HashMap<String, String>>) -> Redirect {
-    assert_eq!(q["response_type"], "code");
-    assert_eq!(q["code_challenge_method"], "S256", "PKCE with S256");
-    let code = format!("code{}", s.codes.lock().expect("lock").len());
-    s.codes.lock().expect("lock").insert(
-        code.clone(),
-        (
-            q["code_challenge"].clone(),
-            q["nonce"].clone(),
-            q["client_id"].clone(),
-        ),
-    );
-    Redirect::to(&format!(
-        "{}?code={code}&state={}",
-        q["redirect_uri"], q["state"]
-    ))
-}
-
-async fn idp_token(
-    State(s): State<Idp>,
-    Form(f): Form<HashMap<String, String>>,
-) -> Result<Json<Value>, axum::http::StatusCode> {
-    assert!(
-        !f.contains_key("client_secret"),
-        "a public client sends no secret"
-    );
-    let (challenge, nonce, client) = s
-        .codes
-        .lock()
-        .expect("lock")
-        .remove(&f["code"])
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
-    if b64::encode_url(&Sha256::digest(f["code_verifier"].as_bytes())) != challenge
-        || f["client_id"] != client
-    {
-        return Err(axum::http::StatusCode::BAD_REQUEST);
-    }
-    let claims = json!({
-        "iss": s.base, "aud": client, "exp": 4_000_000_000u64, "nonce": nonce,
-        "preferred_username": s.user, "sub": "1",
-    });
-    let jwt = format!(
-        "{}.{}.sig",
-        b64::encode_url(b"{\"alg\":\"none\"}"),
-        b64::encode_url(claims.to_string().as_bytes())
-    );
-    Ok(Json(json!({ "id_token": jwt, "access_token": "unused" })))
-}
-
-async fn start_idp(user: &str) -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let base = format!("http://{}", l.local_addr().expect("addr"));
-    let s = Idp {
-        base: base.clone(),
-        codes: Arc::default(),
-        user: user.to_owned(),
-    };
-    let app = Router::new()
-        .route("/.well-known/openid-configuration", get(idp_config))
-        .route("/authorize", get(idp_authorize))
-        .route("/token", post(idp_token))
-        .with_state(s);
-    tokio::spawn(async move { axum::serve(l, app).await });
-    base
 }
 
 // ---- a blocking client ---------------------------------------------------------------------------
@@ -193,6 +97,7 @@ async fn call(
 struct World {
     base: String,
     idp: String,
+    provider: idp::Idp,
     svc: Service<Arc<Scripted>, NoServers>,
     engine: Arc<Scripted>,
     rec: Record,
@@ -212,7 +117,8 @@ async fn world(db: &str) -> World {
             ..Settings::default()
         },
     );
-    let idp = start_idp("alice").await;
+    let provider = idp::start("alice").await;
+    let idp = provider.base.clone();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -221,7 +127,9 @@ async fn world(db: &str) -> World {
         issuer: idp.clone(),
         client_id: "calg-page".into(),
         public_url: base.clone(),
-    }));
+    }))
+    // a key set is read again at once for an unknown kid, so a rotation shows in the test
+    .keys_reread(Duration::ZERO);
     let app = http::router(App {
         svc: svc.clone(),
         auth: Arc::new(auth),
@@ -231,6 +139,7 @@ async fn world(db: &str) -> World {
     World {
         base,
         idp,
+        provider,
         svc,
         engine,
         rec,
@@ -238,8 +147,8 @@ async fn world(db: &str) -> World {
     }
 }
 
-/// The whole sign-in through the identity provider; returns the cookie header value.
-async fn sign_in(w: &World) -> String {
+/// The sign-in up to and including calg's callback; returns the callback's answer.
+async fn callback_reply(w: &World) -> Reply {
     let r = call("GET", format!("{}/auth/login", w.base), vec![], None).await;
     assert_eq!(r.status, 303, "login redirects");
     let to = r.header("location").expect("location");
@@ -248,7 +157,12 @@ async fn sign_in(w: &World) -> String {
     let r = call("GET", to, vec![], None).await;
     let back = r.header("location").expect("back to calg");
     assert!(back.starts_with(&format!("{}/auth/callback", w.base)));
-    let r = call("GET", back, vec![], None).await;
+    call("GET", back, vec![], None).await
+}
+
+/// The whole sign-in through the identity provider; returns the cookie header value.
+async fn sign_in(w: &World) -> String {
+    let r = callback_reply(w).await;
     assert_eq!(r.status, 303);
     let set = r.header("set-cookie").expect("a session cookie");
     for flag in ["HttpOnly", "Secure", "SameSite=Strict"] {
@@ -793,4 +707,61 @@ async fn the_page_is_served_from_the_binary_when_the_feature_is_on() {
         assert_eq!(r.status, 404);
         assert!(r.body.contains("not built into this binary"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_checks_the_signature_and_every_claim() {
+    use idp::{Mode, Signer};
+    let w = world("http_jwt").await;
+    w.rec.person("alice").await.expect("person");
+
+    // every defect is refused and no session is opened
+    for (mode, why) in [
+        (Mode::WrongSignature, "signature does not hold"),
+        (Mode::Tampered, "signature does not hold"),
+        (Mode::WrongAudience, "another client"),
+        (Mode::WrongIssuer, "another issuer"),
+        (Mode::Expired, "expired"),
+        (Mode::WrongNonce, "another sign-in"),
+        (Mode::Unsigned, "accepted algorithm"),
+        (Mode::Hmac, "accepted algorithm"),
+        (Mode::UnknownKid, "key the provider does not publish"),
+    ] {
+        w.provider.set_mode(mode);
+        let r = callback_reply(&w).await;
+        assert_eq!(r.status, 403, "{mode:?} must be refused: {}", r.body);
+        assert!(
+            r.body.contains(why),
+            "{mode:?} for the right reason: {}",
+            r.body
+        );
+        assert!(
+            r.header("set-cookie").is_none(),
+            "{mode:?} opened a session"
+        );
+    }
+
+    // the same provider with a good token signs everybody in, whatever its algorithm; a key it rotates to
+    // is picked up from its key set
+    w.provider.set_mode(Mode::Good);
+    let rsa = Signer::rsa_a("key1");
+    let es = Signer::es256("key-es");
+    let ed = Signer::ed("key-ed");
+    let rsa2 = Signer::rsa_b("key2");
+    for (signer, published) in [
+        (rsa.clone(), vec![rsa.clone()]),
+        (es.clone(), vec![rsa.clone(), es.clone()]),
+        (ed.clone(), vec![ed.clone()]),
+        (rsa2.clone(), vec![rsa2.clone(), ed.clone()]),
+    ] {
+        w.provider.keys(signer.clone(), published);
+        let r = callback_reply(&w).await;
+        assert_eq!(r.status, 303, "{} signs in: {}", signer.alg(), r.body);
+        assert!(r.header("set-cookie").is_some());
+    }
+
+    // a key that is no longer published signs nobody in
+    w.provider.keys(rsa.clone(), vec![rsa2.clone()]);
+    let r = callback_reply(&w).await;
+    assert_eq!(r.status, 403, "a retired key: {}", r.body);
 }

@@ -2,9 +2,9 @@
 //! password route. The person is the `preferred_username` of the identity provider (the LLDAP user name); the
 //! page's session is a random token in a cookie (HttpOnly, Secure, SameSite=Strict) held in memory.
 //!
-//! The ID token comes straight from the token endpoint over TLS in answer to our own request (code + PKCE
-//! verifier), so its signature is not checked (OpenID Connect Core 3.1.3.7 allows this); its issuer, audience,
-//! expiry and nonce are.
+//! The ID token is verified in full (OpenID Connect Core 3.1.3.7): its signature against the provider's JWKS
+//! (read from the discovery document, read again once when the token names a key the cached set lacks), then
+//! issuer, audience, expiry and nonce.
 
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use std::{
 use call::id::PersonId;
 use sha2::{Digest, Sha256};
 
-use crate::b64;
+use crate::{b64, jwt};
 
 #[derive(Clone, Debug)]
 pub struct Oidc {
@@ -36,6 +36,7 @@ impl Oidc {
 struct Provider {
     authorization: String,
     token: String,
+    jwks: String,
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +57,11 @@ pub struct Auth {
     provider: Mutex<Option<Provider>>,
     sessions: Mutex<HashMap<String, Session>>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// The provider's keys and when they were read.
+    keys: Mutex<Option<(Vec<jwt::Key>, Instant)>>,
     ttl: Duration,
+    /// A key set is read again for an unknown `kid` at most this often.
+    keys_reread: Duration,
 }
 
 pub fn random_token(bytes: usize) -> String {
@@ -91,8 +96,16 @@ impl Auth {
             provider: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            keys: Mutex::new(None),
             ttl: Duration::from_secs(8 * 3600),
+            keys_reread: Duration::from_secs(30),
         }
+    }
+
+    /// How often an unknown `kid` may make the key set be read again (default 30 s).
+    pub fn keys_reread(mut self, every: Duration) -> Auth {
+        self.keys_reread = every;
+        self
     }
 
     pub fn configured(&self) -> bool {
@@ -166,6 +179,7 @@ impl Auth {
         let p = Provider {
             authorization: get("authorization_endpoint")?,
             token: get("token_endpoint")?,
+            jwks: get("jwks_uri")?,
         };
         *self.provider.lock().expect("lock") = Some(p.clone());
         Ok(p)
@@ -244,7 +258,7 @@ impl Auth {
             .get("id_token")
             .and_then(|t| t.as_str())
             .ok_or("the identity provider sent no id_token")?;
-        let claims = claims_of(token)?;
+        let claims = self.verified(&p, token)?;
         let text = |k: &str| claims.get(k).and_then(|x| x.as_str()).unwrap_or("");
         if text("iss").trim_end_matches('/') != oidc.issuer.trim_end_matches('/') {
             return Err("the token is from another issuer".into());
@@ -276,14 +290,43 @@ impl Auth {
         Ok(name.to_owned())
     }
 
+    /// The token's claims, when its signature holds against the provider's keys.
+    fn verified(&self, p: &Provider, token: &str) -> Result<serde_json::Value, String> {
+        let cached = self.keys.lock().expect("lock").clone();
+        let (keys, read_at) = match cached {
+            Some(k) => k,
+            None => self.read_keys(p)?,
+        };
+        match jwt::verify(token, &keys) {
+            Err(jwt::Refused::NoKey) if read_at.elapsed() >= self.keys_reread => {
+                // the provider may have rotated its keys
+                let (fresh, _) = self.read_keys(p)?;
+                jwt::verify(token, &fresh).map_err(|e| e.to_string())
+            }
+            other => other.map_err(|e| e.to_string()),
+        }
+    }
+
+    fn read_keys(&self, p: &Provider) -> Result<(Vec<jwt::Key>, Instant), String> {
+        let body = ureq::get(&p.jwks)
+            .timeout(Duration::from_secs(15))
+            .call()
+            .map_err(|e| format!("the identity provider's keys: {e}"))?
+            .into_string()
+            .map_err(|e| format!("the identity provider's keys: {e}"))?;
+        let doc: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| format!("the identity provider's keys: {e}"))?;
+        let keys = jwt::parse_jwks(&doc);
+        if keys.is_empty() {
+            return Err("the identity provider publishes no usable signing key".into());
+        }
+        let got = (keys, Instant::now());
+        *self.keys.lock().expect("lock") = Some(got.clone());
+        Ok(got)
+    }
+
     /// A session for a user name the record knows.
     pub fn open_session(&self, person: PersonId, name: &str) -> String {
         self.open(person, name)
     }
-}
-
-fn claims_of(jwt: &str) -> Result<serde_json::Value, String> {
-    let payload = jwt.split('.').nth(1).ok_or("the token is not a JWT")?;
-    let bytes = b64::decode_url(payload).ok_or("the token is not base64")?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("the token: {e}"))
 }

@@ -187,6 +187,7 @@ dependencies = [
  "hyper-util",
  "inotify",
  "log",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
