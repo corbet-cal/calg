@@ -264,3 +264,544 @@ async fn the_mail_rule_no_mail_leaves_by_sync_in_any_of_the_seven_cases() {
     world::grace().await;
     assert_eq!(world::mails(), before, "zero mail, both directions");
 }
+
+// ---- the service on the real servers --------------------------------------------------------------
+
+use std::time::Duration;
+
+use calg::engine::Endpoints;
+use calg::record::{ConnRow, Record};
+use calg::service::{Service, Settings, Wiring};
+use call::convention::agent::Context;
+use call::convention::envelope::{Actor, Cause};
+use call::convention::external::External;
+use call::slots::g::{Candidate, ConnectionState, PairState, Provider};
+
+struct E2eWiring;
+
+impl Wiring for E2eWiring {
+    fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, String> {
+        Ok(world::endpoints())
+    }
+    fn home(&self, _: &str) -> String {
+        Server::ours().home()
+    }
+}
+
+fn cx(key: &str) -> Context {
+    let o = External::new("test", "e2e", key).expect("external");
+    Context {
+        actor: Actor::Outside(o.clone()),
+        cause: Cause::Outside(o),
+        run: None,
+        key: call::convention::agent::IdempotencyKey::new(key).expect("key"),
+    }
+}
+
+struct Svc {
+    svc: Service<VEngine, E2eWiring>,
+    rec: Record,
+    person: call::id::PersonId,
+    status: tempfile::TempDir,
+    _pg: pg::Pg,
+}
+
+async fn svc(db: &str) -> Svc {
+    let pg = pg::Pg::start();
+    let rec = pg.record(db).await;
+    let person = rec.person("alice").await.expect("person");
+    let status = tempfile::tempdir().expect("status dir");
+    let svc = Service::new(
+        rec.clone(),
+        VEngine::new(status.path()),
+        E2eWiring,
+        Settings {
+            timers: false,
+            ..Settings::default()
+        },
+    );
+    Svc {
+        svc,
+        rec,
+        person,
+        status,
+        _pg: pg,
+    }
+}
+
+impl Svc {
+    /// One calendar on each side (theirs made now; ours made now, or left for the first run to make) and the
+    /// candidate that pairs them.
+    async fn cell(&self, name: &str, make_ours: bool) -> Candidate {
+        let (ours, theirs) = (Server::ours(), Server::theirs());
+        theirs.mkcal(name);
+        if make_ours {
+            ours.mkcal(name);
+        }
+        let cal = self
+            .rec
+            .add_our_calendar(&self.person, name, &ours.href(name), "own", make_ours)
+            .await
+            .expect("our calendar");
+        Candidate {
+            ours: cal.id,
+            theirs: External::new("caldav", "calendar", &theirs.href(name)).expect("external"),
+        }
+    }
+
+    async fn propose(&self, key: &str, cands: Vec<Candidate>) -> call::slots::g::Connection {
+        self.svc
+            .propose(
+                &cx(key),
+                &self.person,
+                Provider::Caldav,
+                &world::unique("alice"),
+                None,
+                cands,
+            )
+            .await
+            .expect("propose")
+    }
+
+    /// Goes live through the preview (first run: ours wins).
+    async fn go_live(&self, key: &str, conn: &ConnectionId) -> calg::service::RunResult {
+        let prev = self
+            .svc
+            .confirm_view(None, conn, calg::service::Intent::Confirm, None)
+            .await
+            .expect("confirm");
+        let (_, r) = self
+            .svc
+            .execute_preview(&cx(key), None, &prev.id, Some(Winner::Ours))
+            .await
+            .expect("execute");
+        r
+    }
+
+    async fn conn(&self, id: &ConnectionId) -> ConnRow {
+        self.rec.connection(id).await.expect("connection")
+    }
+
+    async fn pair(&self, id: &PairId) -> calg::record::PairRow {
+        self.rec.pair(id).await.expect("pair")
+    }
+}
+
+fn same(cal: &str) {
+    assert_eq!(
+        Server::ours().events(cal),
+        Server::theirs().events(cal),
+        "the two sides of {cal} hold the same events"
+    );
+}
+
+/// The first run through a preview, two pairs: one whose calendar of ours does not exist yet (a preview writes
+/// nothing, the run makes it), one where both sides have events. Then a tick of the timer with changes on both
+/// sides and a conflict (ours wins, the losing text is kept), and an idle run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn propose_preview_confirm_tick_and_a_conflict() {
+    let w = svc("e2e_walk").await;
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let (fresh, merged) = (world::unique("fresh"), world::unique("merged"));
+    let c1 = w.cell(&fresh, false).await;
+    let c2 = w.cell(&merged, true).await;
+    for i in 0..3 {
+        theirs.put(
+            &fresh,
+            &format!("f{i}"),
+            &ics(&format!("f{i}"), &format!("Fresh {i}"), 0, &[]),
+        );
+    }
+    theirs.put(&merged, "m1", &ics("m1", "Theirs one", 0, &[]));
+    ours.put(&merged, "m2", &ics("m2", "Ours two", 0, &[]));
+    theirs.put(
+        &merged,
+        "inv",
+        &ics(
+            "inv",
+            "Invitation",
+            0,
+            &[
+                "ORGANIZER;CN=Carol:mailto:carol@outside.example",
+                "ATTENDEE;CN=Alice;RSVP=TRUE:mailto:alice@test.local",
+            ],
+        ),
+    );
+    let conn = w.propose("w1", vec![c1, c2]).await;
+    let mails = world::mails();
+
+    // the preview: what would happen, and nothing happens
+    let prev = w
+        .svc
+        .confirm_view(None, &conn.id, calg::service::Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    assert!(prev.first_run);
+    let total_in: u32 = prev.pairs.iter().map(|p| p.inward.add).sum();
+    let total_out: u32 = prev.pairs.iter().map(|p| p.outward.add).sum();
+    assert_eq!(
+        (total_in, total_out),
+        (3 + 2, 1),
+        "5 come in, our one goes out"
+    );
+    let titles: Vec<_> = prev
+        .pairs
+        .iter()
+        .flat_map(|p| p.items.iter().map(|i| i.title.clone()))
+        .collect();
+    assert!(
+        titles.contains(&"Fresh 1".to_owned()) && titles.contains(&"Ours two".to_owned()),
+        "{titles:?}"
+    );
+    assert!(
+        !ours.exists(&fresh),
+        "a preview does not even make our calendar"
+    );
+    assert_eq!(w.conn(&conn.id).await.state, ConnectionState::Proposed);
+    assert!(
+        w.rec
+            .activity_after(&w.person, 0, 10, false)
+            .await
+            .expect("rows")
+            .is_empty()
+    );
+
+    // confirm: it runs, our calendar is made, both sides end up the same
+    let (_, r) = w
+        .svc
+        .execute_preview(&cx("w2"), None, &prev.id, Some(Winner::Ours))
+        .await
+        .expect("execute");
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert!(ours.exists(&fresh), "the run made our calendar");
+    same(&fresh);
+    same(&merged);
+    assert_eq!(w.conn(&conn.id).await.state, ConnectionState::Live);
+    let pairs = w.rec.pairs_of(&conn.id).await.expect("pairs");
+    assert!(
+        pairs
+            .iter()
+            .all(|p| p.state == PairState::Live && p.has_base)
+    );
+    let rows = w
+        .rec
+        .activity_after(&w.person, 0, 100, false)
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.kind == calg::activity::Kind::Add)
+            .count(),
+        6,
+        "5 in, 1 out"
+    );
+    assert!(
+        rows.iter().any(|r| r.title == "Fresh 2"),
+        "titles are in the traffic"
+    );
+
+    // a change on each side, and the same event changed on both (ours wins)
+    theirs.put(&merged, "m3", &ics("m3", "Added there", 0, &[]));
+    ours.put(&merged, "m4", &ics("m4", "Added here", 0, &[]));
+    ours.put(&merged, "m1", &ics("m1", "Ours says this", 1, &[]));
+    theirs.put(&merged, "m1", &ics("m1", "Theirs says that", 1, &[]));
+    let r = w.svc.run_now(&cx("w3"), &conn.id).await.expect("run");
+    assert!(r.error.is_none(), "{:?}", r.error);
+    same(&merged);
+    assert_eq!(
+        ours.events(&merged)["m1"],
+        "Ours says this",
+        "our side wins"
+    );
+    let rows = w
+        .rec
+        .activity_after(&w.person, 0, 100, false)
+        .await
+        .expect("rows");
+    let conflict = rows
+        .iter()
+        .find(|r| r.kind == calg::activity::Kind::Conflict)
+        .expect("a conflict row");
+    assert!(
+        conflict.detail.contains("Theirs says that"),
+        "the losing text is kept: {}",
+        conflict.detail
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.title == "Added there" || r.title == "Added here")
+            .count(),
+        2
+    );
+
+    // an idle run: nothing is written, nothing new in the traffic
+    let before = w
+        .rec
+        .activity_after(&w.person, 0, 1000, false)
+        .await
+        .expect("rows")
+        .len();
+    let r = w.svc.run_now(&cx("w4"), &conn.id).await.expect("run");
+    assert!(r.rows.is_empty());
+    assert_eq!(
+        w.rec
+            .activity_after(&w.person, 0, 1000, false)
+            .await
+            .expect("rows")
+            .len(),
+        before
+    );
+
+    world::grace().await;
+    assert_eq!(
+        world::mails(),
+        mails,
+        "no mail left through the whole walk, an invitation among the events"
+    );
+}
+
+/// Stop in the middle of a run: some items arrived, the rest did not, nothing is deleted anywhere; resume goes
+/// through a preview that shows exactly the rest; executing it completes the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn stop_in_the_middle_of_a_run_and_resume_through_a_preview() {
+    let w = svc("e2e_stop").await;
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let name = world::unique("stop");
+    let c = w.cell(&name, true).await;
+    theirs.put(&name, "anchor", &ics("anchor", "anchor", 0, &[]));
+    let conn = w.propose("s1", vec![c]).await;
+    w.go_live("s2", &conn.id).await;
+    same(&name);
+    let many = 150;
+    for i in 0..many {
+        theirs.put(
+            &name,
+            &format!("b{i}"),
+            &ics(&format!("b{i}"), &format!("Bulk {i}"), 0, &[]),
+        );
+    }
+    let run = {
+        let s = w.svc.clone();
+        let id = conn.id;
+        tokio::spawn(async move { s.run_now(&cx("s3"), &id).await })
+    };
+    // wait for the first items to arrive on our side, then stop (no event exists to wait on: the arrival is
+    // visible only by asking our server)
+    let mut seen = 0;
+    for _ in 0..400 {
+        seen = ours.events(&name).len() - 1;
+        if seen >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen >= 5, "the run started writing");
+    let stopped = w.svc.stop(&cx("s4"), None, &conn.id).await.expect("stop");
+    assert_eq!(stopped.state, ConnectionState::Stopped);
+    let _ = run.await.expect("join");
+    let arrived = ours.events(&name).len() - 1;
+    assert!(
+        arrived >= 5 && arrived < many,
+        "the stop cut the run: {arrived} of {many} arrived"
+    );
+    assert_eq!(
+        theirs.events(&name).len(),
+        many + 1,
+        "nothing was deleted at theirs"
+    );
+    assert!(
+        ours.events(&name).contains_key("anchor"),
+        "nothing was deleted at ours"
+    );
+    let pairs = w.rec.pairs_of(&conn.id).await.expect("pairs");
+    assert!(
+        pairs.iter().all(|p| p.state == PairState::Stopped),
+        "a stop stops the pairs"
+    );
+    // no state is flipped back by the run that was cut
+    assert_eq!(w.conn(&conn.id).await.state, ConnectionState::Stopped);
+    // a stopped connection runs nothing
+    assert!(w.svc.run_now(&cx("s5"), &conn.id).await.is_err());
+
+    // resume: the preview shows the rest and only the rest
+    let prev = w
+        .svc
+        .confirm_view(None, &conn.id, calg::service::Intent::Resume, None)
+        .await
+        .expect("resume preview");
+    let rest: u32 = prev.pairs.iter().map(|p| p.inward.add).sum();
+    assert_eq!(rest as usize, many - arrived, "exactly what is missing");
+    assert_eq!(
+        prev.pairs
+            .iter()
+            .map(|p| p.inward.remove + p.outward.remove)
+            .sum::<u32>(),
+        0
+    );
+    assert_eq!(
+        w.conn(&conn.id).await.state,
+        ConnectionState::Stopped,
+        "a preview changes nothing"
+    );
+    w.svc
+        .execute_preview(&cx("s6"), None, &prev.id, Some(Winner::Ours))
+        .await
+        .expect("execute");
+    assert_eq!(w.conn(&conn.id).await.state, ConnectionState::Live);
+    same(&name);
+    assert_eq!(ours.events(&name).len(), many + 1);
+}
+
+/// More removals than the limit hold the pair: ours keeps everything until the person reviews; a calendar emptied
+/// at theirs holds too (never an empty calendar mirrored into ours).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn mass_removal_is_held_until_the_person_reviews_it() {
+    let w = svc("e2e_held").await;
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let name = world::unique("held");
+    let c = w.cell(&name, true).await;
+    for i in 0..30 {
+        theirs.put(
+            &name,
+            &format!("k{i}"),
+            &ics(&format!("k{i}"), &format!("Keep {i}"), 0, &[]),
+        );
+    }
+    let conn = w.propose("h1", vec![c]).await;
+    w.go_live("h2", &conn.id).await;
+    same(&name);
+
+    // 12 removed at theirs: more than 10 events and more than 10 %
+    for i in 0..12 {
+        theirs.delete(&name, &format!("k{i}"));
+    }
+    let r = w.svc.run_now(&cx("h3"), &conn.id).await.expect("run");
+    assert!(
+        r.rows
+            .iter()
+            .all(|x| x.kind != calg::activity::Kind::Remove)
+    );
+    let pair = w.rec.pairs_of(&conn.id).await.expect("pairs")[0].clone();
+    assert_eq!(pair.state, PairState::Held, "{:?}", pair.reason);
+    assert_eq!(
+        ours.events(&name).len(),
+        30,
+        "nothing was removed on our side"
+    );
+    let (_, again) = (0, w.svc.run_now(&cx("h4"), &conn.id).await.expect("run"));
+    assert!(again.rows.is_empty(), "a held pair runs nothing");
+    assert_eq!(ours.events(&name).len(), 30);
+
+    // review shows exactly those removals; executing lets the pair go on
+    let prev = w
+        .svc
+        .confirm_view(
+            None,
+            &conn.id,
+            calg::service::Intent::Review,
+            Some(&pair.id),
+        )
+        .await
+        .expect("review");
+    assert_eq!(prev.pairs[0].inward.remove, 12);
+    assert!(prev.pairs[0].held);
+    w.svc
+        .execute_preview(&cx("h5"), None, &prev.id, Some(Winner::Ours))
+        .await
+        .expect("execute");
+    assert_eq!(w.pair(&pair.id).await.state, PairState::Live);
+    assert_eq!(ours.events(&name).len(), 18);
+    same(&name);
+    let rows = w
+        .rec
+        .activity_after(&w.person, 0, 200, false)
+        .await
+        .expect("rows");
+    let gone: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind == calg::activity::Kind::Remove)
+        .collect();
+    assert_eq!(gone.len(), 12);
+    assert!(
+        gone.iter().all(|r| r.title.starts_with("Keep ")),
+        "a removal carries the title the item had"
+    );
+
+    // the whole calendar emptied at theirs: held, ours untouched
+    for i in 12..30 {
+        theirs.delete(&name, &format!("k{i}"));
+    }
+    w.svc.run_now(&cx("h6"), &conn.id).await.expect("run");
+    assert_eq!(w.pair(&pair.id).await.state, PairState::Held);
+    assert_eq!(
+        ours.events(&name).len(),
+        18,
+        "an emptied calendar is not mirrored"
+    );
+}
+
+/// The status file of a live pair is gone: the pair stops with a reason, nothing is changed on either side, and
+/// resume goes through a preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn a_lost_status_file_stops_the_pair_and_resume_recovers_it() {
+    let w = svc("e2e_lost").await;
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let name = world::unique("lost");
+    let c = w.cell(&name, true).await;
+    for i in 0..4 {
+        theirs.put(
+            &name,
+            &format!("l{i}"),
+            &ics(&format!("l{i}"), &format!("Lost {i}"), 0, &[]),
+        );
+    }
+    let conn = w.propose("l1", vec![c]).await;
+    w.go_live("l2", &conn.id).await;
+    same(&name);
+    let pair = w.rec.pairs_of(&conn.id).await.expect("pairs")[0].clone();
+    let file = w.status.path().join(format!("{}.status", pair.id));
+    assert!(file.exists(), "one status file per calendar pair");
+    std::fs::remove_file(&file).expect("remove the status file");
+    theirs.put(&name, "l9", &ics("l9", "New after the loss", 0, &[]));
+    let r = w.svc.run_now(&cx("l3"), &conn.id).await.expect("run");
+    assert!(r.rows.is_empty());
+    let p = w.pair(&pair.id).await;
+    assert_eq!(p.state, PairState::Stopped);
+    assert!(
+        p.reason.as_deref().unwrap_or("").contains("missing"),
+        "{:?}",
+        p.reason
+    );
+    assert_eq!(
+        ours.events(&name).len(),
+        4,
+        "nothing was copied without the file"
+    );
+    assert_eq!(theirs.events(&name).len(), 5);
+    assert_eq!(
+        w.conn(&conn.id).await.state,
+        ConnectionState::Live,
+        "only the pair stops"
+    );
+
+    // resume: the preview treats everything as new but shows it; executing rebuilds the file
+    let prev = w
+        .svc
+        .confirm_view(None, &conn.id, calg::service::Intent::Resume, None)
+        .await
+        .expect("resume");
+    let n = prev.pairs[0].inward.add + prev.pairs[0].inward.change + prev.pairs[0].outward.add;
+    assert!(n >= 1, "the preview shows the difference");
+    w.svc
+        .execute_preview(&cx("l4"), None, &prev.id, Some(Winner::Ours))
+        .await
+        .expect("execute");
+    assert_eq!(w.pair(&pair.id).await.state, PairState::Live);
+    assert!(file.exists());
+    same(&name);
+    assert_eq!(ours.events(&name).len(), 5);
+}

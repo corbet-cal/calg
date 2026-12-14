@@ -574,17 +574,24 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 })
                 .collect(),
             (Intent::Resume, ConnectionState::Live) => {
-                let held: Vec<_> = all
+                // a live connection has pairs that wait: held, stopped (a lost status file) or ticked since
+                let waiting: Vec<_> = all
                     .into_iter()
-                    .filter(|p| p.state == PairState::Held)
+                    .filter(|p| {
+                        p.direction == Direction::Both
+                            && matches!(
+                                p.state,
+                                PairState::Held | PairState::Stopped | PairState::Proposed
+                            )
+                    })
                     .collect();
-                if held.is_empty() {
+                if waiting.is_empty() {
                     return Err(Refusal::conflict(
-                        "nothing waits: the connection is live and nothing is held",
+                        "nothing waits: the connection is live and no pair is held or stopped",
                     )
                     .into());
                 }
-                held
+                waiting
             }
             (Intent::Resume, ConnectionState::Proposed) => {
                 return Err(

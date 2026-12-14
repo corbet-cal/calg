@@ -244,6 +244,8 @@ struct Planned1 {
 
 impl VEngine {
     pub fn new(status_dir: impl Into<PathBuf>) -> VEngine {
+        // the library reports an emptied calendar only as a log record: the engine reads it (E5)
+        init_logging();
         VEngine {
             status_dir: status_dir.into(),
         }
@@ -615,11 +617,20 @@ impl Engine for VEngine {
                             .a
                             .set_property(&pr.ours_href, Property::DisplayName, &pr.ours_name)
                             .await;
+                        // the server spells the address its own way (a `@` in an account name is `%40`
+                        // or not): use its spelling, read back
+                        let after = Self::listing(&sides.a, &sides.tap)
+                            .await
+                            .unwrap_or_default();
+                        let spelled = after
+                            .iter()
+                            .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href))
+                            .map_or_else(|| pr.ours_href.clone(), |c| c.href.clone());
                         ours.push(DiscCal {
-                            href: pr.ours_href.clone(),
+                            href: spelled.clone(),
                             name: pr.ours_name.clone(),
                         });
-                        pr.ours_href.clone()
+                        spelled
                     }
                     Err(e) => {
                         if gate.stopped() {

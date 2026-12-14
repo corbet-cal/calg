@@ -25,11 +25,12 @@ trap cleanup EXIT
 
 # the tests are built first, outside the namespace (it has no network)
 cd "$root"
-bin=$(cargo test --test e2e --no-run --message-format=json 2>/dev/null | python3 -c '
-import json, sys
+export CALG_T="${CALG_E2E_TEST:-e2e}"
+bin=$(cargo test --test "${CALG_E2E_TEST:-e2e}" --no-run --message-format=json 2>/dev/null | python3 -c '
+import json, os, sys
 for l in sys.stdin:
     m = json.loads(l)
-    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "e2e" and m.get("executable"):
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == os.environ["CALG_T"] and m.get("executable"):
         print(m["executable"])')
 [ -x "$bin" ] || { echo "no e2e test binary"; exit 2; }
 
