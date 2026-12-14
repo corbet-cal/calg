@@ -390,3 +390,23 @@ impl Engine for Scripted {
         })
     }
 }
+
+/// A scripted engine shared by a test and the service it feeds.
+impl Engine for Arc<Scripted> {
+    fn discover(
+        &self,
+        e: &Endpoints,
+    ) -> impl Future<Output = Result<Discovered, EngineError>> + Send {
+        self.as_ref().discover(e)
+    }
+    fn plan(&self, run: &Run) -> impl Future<Output = Result<Vec<PairPlan>, EngineError>> + Send {
+        self.as_ref().plan(run)
+    }
+    fn execute(
+        &self,
+        run: &Run,
+        gate: &dyn Gate,
+    ) -> impl Future<Output = Result<Report, EngineError>> + Send {
+        self.as_ref().execute(run, gate)
+    }
+}

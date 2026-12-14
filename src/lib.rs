@@ -18,14 +18,18 @@
 //!   that pair's two calendars.
 
 pub mod activity;
+pub mod auth;
 pub mod b64;
 pub mod dav;
 pub mod decl;
 pub mod declare;
 pub mod engine;
 pub mod gateway;
+pub mod http;
 pub mod mailsafe;
+pub mod page;
 pub mod record;
+pub mod serve;
 pub mod service;
 pub mod vengine;
 pub mod view;

@@ -86,6 +86,28 @@ pub trait Wiring: Send + Sync + 'static {
     }
 }
 
+/// A wiring without servers, for tests that run on the scripted engine.
+pub struct NoServers;
+
+impl Wiring for NoServers {
+    fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, String> {
+        use crate::engine::{Access, Secret};
+        let a = Access {
+            url: "http://127.0.0.1:1/".into(),
+            start: Default::default(),
+            user: "nobody".into(),
+            secret: Secret::new("none"),
+        };
+        Ok(Endpoints {
+            ours: a.clone(),
+            theirs: a,
+        })
+    }
+    fn home(&self, person: &str) -> String {
+        format!("/cal/{person}/")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// The timer of a live connection (D8).

@@ -21,6 +21,42 @@ enum Cmd {
     Apply(Args),
     /// List the drift between the declaration and Keeper; change nothing (exit 3 when there is drift)
     Check(Args),
+    /// Serve the sync page and keep the connections' calendars the same (PostgreSQL, declaration, engine, API)
+    Serve(ServeArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    /// Where to listen
+    #[arg(long, default_value = "127.0.0.1:8480", env = "CALG_LISTEN")]
+    listen: std::net::SocketAddr,
+    /// A PostgreSQL connection string, for example "host=/run/postgresql user=calg dbname=calg"
+    #[arg(long, env = "CALG_DATABASE")]
+    database: String,
+    /// The declaration (people.<name>) as JSON; reloaded when the file changes
+    #[arg(long, env = "CALG_DECLARATION")]
+    declaration: PathBuf,
+    /// Where the status files live (one per calendar pair)
+    #[arg(long, env = "CALG_STATUS_DIR")]
+    status_dir: PathBuf,
+    /// Secret files: ours/<person> and one per external account reference
+    #[arg(long, env = "CALG_CREDENTIALS")]
+    credentials: PathBuf,
+    /// The address of a person's calendar home on our server; {account} is the account name
+    #[arg(long, env = "CALG_OURS_URL")]
+    ours_url: String,
+    /// Where the page is served, for example https://sync.example.org
+    #[arg(long, env = "CALG_PUBLIC_URL")]
+    public_url: String,
+    /// The OpenID Connect issuer (authorization code with PKCE, public client)
+    #[arg(long, env = "CALG_OIDC_ISSUER")]
+    oidc_issuer: Option<String>,
+    /// The OpenID Connect client id
+    #[arg(long, env = "CALG_OIDC_CLIENT")]
+    oidc_client: Option<String>,
+    /// Seconds between two runs of a live connection
+    #[arg(long, default_value_t = 300, env = "CALG_INTERVAL")]
+    interval: u64,
 }
 
 #[derive(clap::Args)]
@@ -46,6 +82,7 @@ fn go(cmd: Cmd) -> Result<(bool, bool)> {
     let (a, check) = match cmd {
         Cmd::Apply(a) => (a, false),
         Cmd::Check(a) => (a, true),
+        Cmd::Serve(_) => unreachable!("handled in main"),
     };
     let mut values = BTreeMap::new();
     for sf in &a.set_file {
@@ -81,7 +118,39 @@ fn go(cmd: Cmd) -> Result<(bool, bool)> {
 }
 
 fn main() -> ExitCode {
-    match go(Cli::parse().cmd) {
+    let cmd = Cli::parse().cmd;
+    if let Cmd::Serve(a) = cmd {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("calg: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let cfg = calg::serve::Config {
+            listen: a.listen,
+            database: a.database,
+            declaration: a.declaration,
+            status_dir: a.status_dir,
+            credentials: a.credentials,
+            ours_url: a.ours_url,
+            public_url: a.public_url,
+            oidc_issuer: a.oidc_issuer,
+            oidc_client: a.oidc_client,
+            interval: std::time::Duration::from_secs(a.interval),
+        };
+        return match rt.block_on(calg::serve::serve(cfg)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("calg: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    match go(cmd) {
         Ok((true, true)) => ExitCode::from(3),
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {

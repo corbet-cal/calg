@@ -8,9 +8,9 @@ mod pg;
 
 use std::sync::Arc;
 
-use calg::engine::{Access, Endpoints, Scripted, Secret};
-use calg::record::{ConnRow, NewPair, Record};
-use calg::service::{Service, Settings, Wiring};
+use calg::engine::Scripted;
+use calg::record::{NewPair, Record};
+use calg::service::{NoServers, Service, Settings};
 use call::contract::{self, Seed, TypeSeed};
 use call::convention::agent::Context;
 use call::convention::envelope::Envelope;
@@ -28,58 +28,8 @@ use call::slots::g::{
 use call::store::CalendarStore;
 use call::time::Span;
 
-pub struct TestWiring;
-
-impl Wiring for TestWiring {
-    fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, String> {
-        let a = Access {
-            url: "http://127.0.0.1:1/".into(),
-            start: Default::default(),
-            user: "u".into(),
-            secret: Secret::new("x"),
-        };
-        Ok(Endpoints {
-            ours: a.clone(),
-            theirs: a,
-        })
-    }
-    fn home(&self, person: &str) -> String {
-        format!("/cal/{person}/")
-    }
-}
-
-/// A shared handle on the scripted engine, so the harness can seed it.
-struct Shared(Arc<Scripted>);
-
-impl calg::engine::Engine for Shared {
-    fn discover(
-        &self,
-        e: &Endpoints,
-    ) -> impl std::future::Future<
-        Output = Result<calg::engine::Discovered, calg::engine::EngineError>,
-    > + Send {
-        self.0.discover(e)
-    }
-    fn plan(
-        &self,
-        run: &calg::engine::Run,
-    ) -> impl std::future::Future<
-        Output = Result<Vec<calg::engine::PairPlan>, calg::engine::EngineError>,
-    > + Send {
-        self.0.plan(run)
-    }
-    fn execute(
-        &self,
-        run: &calg::engine::Run,
-        gate: &dyn calg::engine::Gate,
-    ) -> impl std::future::Future<Output = Result<calg::engine::Report, calg::engine::EngineError>> + Send
-    {
-        self.0.execute(run, gate)
-    }
-}
-
 struct Harness {
-    svc: Service<Shared, TestWiring>,
+    svc: Service<Arc<Scripted>, NoServers>,
     engine: Arc<Scripted>,
     mem: Memory,
     rec: Record,
@@ -255,8 +205,8 @@ async fn the_gateway_contract_holds() {
     let engine = Arc::new(Scripted::default());
     let svc = Service::new(
         rec.clone(),
-        Shared(engine.clone()),
-        TestWiring,
+        engine.clone(),
+        NoServers,
         Settings {
             timers: false,
             ..Settings::default()
