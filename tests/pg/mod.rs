@@ -9,7 +9,10 @@ use std::{
 };
 
 pub struct Pg {
-    dir: tempfile::TempDir,
+    /// `None` when the server belongs to someone else (`CALG_TEST_PG_SOCKET`: the e2e script starts one
+    /// outside its namespace, because PostgreSQL refuses to run as the namespace's root).
+    dir: Option<tempfile::TempDir>,
+    external: Option<String>,
     bin: PathBuf,
 }
 
@@ -34,6 +37,13 @@ fn run(cmd: &mut Command) {
 
 impl Pg {
     pub fn start() -> Pg {
+        if let Some(sock) = std::env::var_os("CALG_TEST_PG_SOCKET") {
+            return Pg {
+                dir: None,
+                external: Some(sock.to_string_lossy().into_owned()),
+                bin: tool("pg_ctl"),
+            };
+        }
         // a short path: the socket path may not exceed about 100 bytes
         let dir = tempfile::Builder::new()
             .prefix("calgpg")
@@ -69,17 +79,20 @@ impl Pg {
             "start",
         ]));
         Pg {
-            dir,
+            dir: Some(dir),
+            external: None,
             bin: tool("pg_ctl"),
         }
     }
 
     /// The connection string of the server's own database.
     pub fn conninfo(&self, db: &str) -> String {
-        format!(
-            "host={} user=calg dbname={db}",
-            self.dir.path().join("s").display()
-        )
+        let host = match (&self.external, &self.dir) {
+            (Some(s), _) => s.clone(),
+            (None, Some(d)) => d.path().join("s").display().to_string(),
+            (None, None) => unreachable!("a server is somewhere"),
+        };
+        format!("host={host} user=calg dbname={db}")
     }
 
     /// A fresh database with the record's schema.
@@ -100,15 +113,17 @@ impl Pg {
 
 impl Drop for Pg {
     fn drop(&mut self) {
-        let _ = Command::new(&self.bin)
-            .args([
-                "-D",
-                self.dir.path().join("d").to_str().unwrap_or(""),
-                "-m",
-                "immediate",
-                "-w",
-                "stop",
-            ])
-            .output();
+        if let Some(dir) = &self.dir {
+            let _ = Command::new(&self.bin)
+                .args([
+                    "-D",
+                    dir.path().join("d").to_str().unwrap_or(""),
+                    "-m",
+                    "immediate",
+                    "-w",
+                    "stop",
+                ])
+                .output();
+        }
     }
 }
