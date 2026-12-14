@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
-    sync::Mutex,
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -35,11 +35,21 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Where discovery of a server's calendars starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Start {
+    /// The URL is the collection home itself (our server).
+    #[default]
+    Home,
+    /// The URL is a context path: principal, home set, then the collections (a provider).
+    Context,
+}
+
 /// A CalDAV server and the login to it.
 #[derive(Clone, Debug)]
 pub struct Access {
-    /// Where discovery starts (a collections home or a context path).
     pub url: String,
+    pub start: Start,
     pub user: String,
     pub secret: Secret,
 }
@@ -131,6 +141,8 @@ pub enum Decision {
 pub trait Gate: Send + Sync {
     /// Checked before every pair, every batch and every item (D9).
     fn stopped(&self) -> bool;
+    /// The flag behind `stopped`, for the HTTP layer: a write is refused once it is set.
+    fn stop_flag(&self) -> Arc<AtomicBool>;
     fn decide(&self, plan: &PairPlan) -> Decision;
 }
 
@@ -161,6 +173,22 @@ pub struct PairReport {
     pub plan: PairPlan,
     pub outcome: Outcome,
     pub done: Vec<Done>,
+}
+
+/// The server asked for less traffic (429 or 5xx): the connection's task waits before its next run (D8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backoff {
+    /// The server's own Retry-After, when it sent one.
+    pub retry_after: Option<Duration>,
+}
+
+/// What a run did.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub pairs: Vec<PairReport>,
+    pub backoff: Option<Backoff>,
+    /// How many requests the run made (the run sheet measures an idle run).
+    pub requests: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +238,7 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         run: &Run,
         gate: &dyn Gate,
-    ) -> impl Future<Output = Result<Vec<PairReport>, EngineError>> + Send;
+    ) -> impl Future<Output = Result<Report, EngineError>> + Send;
 }
 
 /// An engine that does what a test tells it (the stand-in for `contract::gateway` and the service tests).
@@ -294,7 +322,7 @@ impl Engine for Scripted {
             .collect())
     }
 
-    async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Vec<PairReport>, EngineError> {
+    async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
         let plans = self.plan(run).await?;
         let mut reports = Vec::new();
         for plan in plans {
@@ -355,6 +383,10 @@ impl Engine for Scripted {
         s.plans.remove(&run.connection);
         s.executed
             .push((run.connection, reports.iter().map(|r| r.done.len()).sum()));
-        Ok(reports)
+        Ok(Report {
+            pairs: reports,
+            backoff: None,
+            requests: 0,
+        })
     }
 }

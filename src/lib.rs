@@ -17,10 +17,14 @@
 //! * `only` limits an `apply` or `check` to one named pair (the first live test of a new setup), and resolves only
 //!   that pair's two calendars.
 
+pub mod b64;
+pub mod dav;
 pub mod decl;
 pub mod declare;
 pub mod engine;
+pub mod mailsafe;
 pub mod record;
+pub mod vengine;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;

@@ -1,0 +1,736 @@
+//! The engine on the vstorage library (pimsync's core): one `StoragePair` and one status file per calendar
+//! pair (E4, M5), our own conflict resolver (E2), `on_empty skip` and `on_delete skip`, collection properties
+//! not synced (S5), no date window (D11), the `log` logger that turns "has been emptied" into a hold (E5),
+//! our calendar made or verified before each run (E6), and the mail rule around every write (E8).
+//!
+//! Never trace logging (D10): the logger caps at Info.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use call::id::PairId;
+use call::slots::g::{Flow, Op, Planned};
+use futures_util::StreamExt;
+use vstorage::{
+    DiscoveryMode,
+    base::{Item, Storage},
+    caldav::CalDavStorage,
+    libdav::dav::WebDavClient,
+    property::Property,
+    sync::{
+        Side, TwoWaySync,
+        conflict::{ConflictInfo, ConflictResolver, resolve_batch},
+        declare::{CollectionDescription, OnDelete, OnEmpty, StoragePair, SyncedCollection},
+        execute::Executor,
+        operation::{ItemOp, PropertyOp, PropertyOpKind, StatusWrite, StorageWrite, WriteItem},
+        plan::{OperationBatch, Plan},
+        status::StatusDatabase,
+    },
+};
+
+use crate::dav::{self, STOPPED_TEXT, Tap};
+use crate::engine::{
+    Access, Backoff, Block, Decision, DiscCal, Discovered, Done, Endpoints, Engine, EngineError,
+    Fault, Gate, Outcome, PairPlan, PairReport, PairRun, Report, Run, Start, Winner,
+};
+use crate::mailsafe::Mailsafe;
+
+// ---- the log: vstorage reports some decisions only as log records (E5) -----------------------------
+
+/// The records of the library that the engine must read (a calendar emptied on one side, a token not stored).
+struct LogBook {
+    records: Mutex<Vec<String>>,
+}
+
+static BOOK: OnceLock<LogBook> = OnceLock::new();
+
+fn book() -> &'static LogBook {
+    BOOK.get_or_init(|| LogBook {
+        records: Mutex::new(Vec::new()),
+    })
+}
+
+struct Logger;
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        // D10: never trace (it writes credentials and event data), and no debug either
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        if r.target().starts_with("vstorage") && r.level() <= log::Level::Warn {
+            let mut v = book().records.lock().expect("lock");
+            if v.len() >= 500 {
+                v.remove(0);
+            }
+            v.push(r.args().to_string());
+        }
+        if !r.target().starts_with("vstorage") || r.level() <= log::Level::Warn {
+            eprintln!("{} {}: {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Installs the logger (once per process; a second call changes nothing).
+pub fn init_logging() {
+    static L: Logger = Logger;
+    let _ = log::set_logger(&L);
+    log::set_max_level(log::LevelFilter::Info);
+}
+
+/// The records that name `alias` (a pair id), removed from the book.
+fn take_records(alias: &str) -> Vec<String> {
+    let mut v = book().records.lock().expect("lock");
+    let (mine, rest): (Vec<_>, Vec<_>) = v.drain(..).partition(|m| m.contains(alias));
+    *v = rest;
+    mine
+}
+
+// ---- our resolver (E2) ---------------------------------------------------------------------------
+
+/// Keeps one side's copy and writes it over the other, targeting the etag JUST read from the losing side
+/// (vstorage's own `KeepSideResolver` targets the etag of the last run and gets HTTP 412).
+struct KeepSide(Winner);
+
+impl ConflictResolver for KeepSide {
+    fn resolve_item(&self, c: ConflictInfo) -> ItemOp {
+        let (source, target_side, target_version) = match self.0 {
+            Winner::Ours => (c.a, Side::B, c.b.state.version),
+            Winner::Theirs => (c.b, Side::A, c.a.state.version),
+        };
+        let status_write = match c.old {
+            Some(old) => StatusWrite::Update { old },
+            None => StatusWrite::Insert,
+        };
+        ItemOp::Write(WriteItem {
+            source: source.into(),
+            target_side,
+            storage_write: StorageWrite::Update {
+                target: target_version,
+            },
+            status_write,
+        })
+    }
+
+    fn resolve_property(
+        &self,
+        property: vstorage::property::Property,
+        value_a: String,
+        value_b: String,
+    ) -> PropertyOp {
+        let (value, side) = match self.0 {
+            Winner::Ours => (value_a, Side::B),
+            Winner::Theirs => (value_b, Side::A),
+        };
+        PropertyOp {
+            property,
+            kind: PropertyOpKind::Write { value, side },
+        }
+    }
+}
+
+// ---- helpers --------------------------------------------------------------------------------------
+
+/// The title of an event: its first SUMMARY (unfolded, unescaped for commas).
+pub fn title(item: &Item) -> String {
+    let raw = item.as_str().replace("\r\n ", "").replace("\r\n\t", "");
+    raw.lines()
+        .find_map(|l| {
+            let l = l.trim_end_matches('\r');
+            let (name, value) = l.split_once(':')?;
+            (name == "SUMMARY" || name.starts_with("SUMMARY;")).then(|| {
+                value
+                    .replace("\\,", ",")
+                    .replace("\\;", ";")
+                    .replace("\\n", " ")
+            })
+        })
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "(no title)".into())
+}
+
+/// A collection address compared without the spelling of its percent escapes or its trailing slash.
+pub fn norm_href(h: &str) -> String {
+    let b = h.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&h[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let mut s = String::from_utf8_lossy(&out).into_owned();
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn fault_of(text: &str) -> Fault {
+    if text.contains("401") || text.to_ascii_lowercase().contains("unauthorized") {
+        Fault::Login
+    } else if text.contains("429")
+        || ["500", "502", "503", "504"]
+            .iter()
+            .any(|c| text.contains(&format!("BadStatusCode({c})")))
+    {
+        Fault::Busy
+    } else {
+        Fault::Other
+    }
+}
+
+fn err(prefix: &str, e: &dyn std::fmt::Debug, tap: &Tap) -> EngineError {
+    let text = format!("{prefix}: {e:?}");
+    let text: String = text.chars().take(400).collect();
+    let mut fault = fault_of(&text);
+    let retry_after = match tap.busy() {
+        Some(r) => {
+            fault = Fault::Busy;
+            r
+        }
+        None => None,
+    };
+    EngineError {
+        fault,
+        message: text,
+        retry_after,
+    }
+}
+
+/// The uid an execution error names: `... (uid: x1): ...`.
+fn error_uid(text: &str) -> Option<&str> {
+    let i = text.find("(uid: ")? + 6;
+    let j = text[i..].find(')')? + i;
+    Some(&text[i..j])
+}
+
+// ---- the engine ----------------------------------------------------------------------------------
+
+pub struct VEngine {
+    status_dir: PathBuf,
+}
+
+struct Sides {
+    a: Arc<dyn Storage>,
+    b: Arc<dyn Storage>,
+    tap: Arc<Tap>,
+}
+
+struct Planned1 {
+    plan: PairPlan,
+    batch: Option<OperationBatch>,
+    lost: HashMap<String, String>,
+    /// The status file this plan read (or created, when executing).
+    status: Option<Arc<StatusDatabase>>,
+}
+
+impl VEngine {
+    pub fn new(status_dir: impl Into<PathBuf>) -> VEngine {
+        VEngine {
+            status_dir: status_dir.into(),
+        }
+    }
+
+    fn status_path(&self, pair: &PairId) -> PathBuf {
+        self.status_dir.join(format!("{pair}.status"))
+    }
+
+    async fn storage(
+        access: &Access,
+        stop: Arc<AtomicBool>,
+        tap: Arc<Tap>,
+    ) -> Result<Arc<dyn Storage>, EngineError> {
+        let client = dav::guarded(access, stop, tap.clone());
+        let url = access
+            .url
+            .parse()
+            .map_err(|e| EngineError::other(format!("the address {:?}: {e}", access.url)))?;
+        let webdav = WebDavClient::new(url, client);
+        let mode = match access.start {
+            Start::Home => DiscoveryMode::Collections,
+            Start::Context => DiscoveryMode::Context,
+        };
+        let s = CalDavStorage::builder(webdav)
+            .with_discovery(mode)
+            .build()
+            .await
+            .map_err(|e| err("connecting", &e, &tap))?;
+        // the mail rule: every read and write of an item passes the wrapper (E8)
+        Ok(Mailsafe::wrap(Arc::new(s)))
+    }
+
+    async fn sides(&self, ep: &Endpoints, stop: Arc<AtomicBool>) -> Result<Sides, EngineError> {
+        let tap = Arc::new(Tap::default());
+        let (a, b) = tokio::join!(
+            Self::storage(&ep.ours, stop.clone(), tap.clone()),
+            Self::storage(&ep.theirs, stop, tap.clone())
+        );
+        let a = a.map_err(|e| EngineError {
+            message: format!("our server: {}", e.message),
+            ..e
+        })?;
+        let b = b.map_err(|e| EngineError {
+            message: format!("the provider: {}", e.message),
+            ..e
+        })?;
+        Ok(Sides { a, b, tap })
+    }
+
+    /// The listing of a side: (href, name).
+    async fn listing(s: &Arc<dyn Storage>, tap: &Tap) -> Result<Vec<DiscCal>, EngineError> {
+        let d = s
+            .discover_collections()
+            .await
+            .map_err(|e| err("listing calendars", &e, tap))?;
+        Ok(d.collections()
+            .iter()
+            .map(|c| DiscCal {
+                href: c.href().to_string(),
+                name: c
+                    .properties()
+                    .iter()
+                    .find(|p| p.property == Property::DisplayName)
+                    .map(|p| p.value.clone())
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        c.href()
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned()
+                    }),
+            })
+            .collect())
+    }
+
+    /// The pair's StoragePair: one mapping, explicit hrefs, the fixed settings (S5).
+    fn storage_pair(
+        sides: &Sides,
+        pair: &PairRun,
+        ours_href: &str,
+        theirs_href: &str,
+    ) -> StoragePair {
+        let alias = pair.pair.to_string();
+        let mapping = SyncedCollection::mapped(
+            alias,
+            CollectionDescription::Href {
+                href: ours_href.to_owned(),
+            },
+            CollectionDescription::Href {
+                href: theirs_href.to_owned(),
+            },
+        )
+        .on_empty(OnEmpty::Skip)
+        .on_delete(OnDelete::Skip);
+        StoragePair::new(sides.a.clone(), sides.b.clone())
+            .with_mode(Arc::new(TwoWaySync))
+            .on_empty(OnEmpty::Skip)
+            .on_delete(OnDelete::Skip)
+            .sync_properties(false)
+            .with_mapping(mapping)
+    }
+
+    /// Plans one pair. `create`: the status file is made when missing (executing); else it is only read.
+    async fn plan_pair(
+        &self,
+        sides: &Sides,
+        pr: &PairRun,
+        ours_href: &str,
+        theirs_href: &str,
+        winner: Winner,
+        create: bool,
+    ) -> Result<Planned1, EngineError> {
+        let path = self.status_path(&pr.pair);
+        let existed = path.exists();
+        let status = if create {
+            Some(Arc::new(StatusDatabase::open_or_create(&path).map_err(
+                |e| EngineError::other(format!("the status file: {e}")),
+            )?))
+        } else {
+            StatusDatabase::open(&path)
+                .map_err(|e| EngineError::other(format!("the status file: {e}")))?
+                .map(Arc::new)
+        };
+        let pair = Self::storage_pair(sides, pr, ours_href, theirs_href);
+        let mut stream = Plan::new(pair.clone(), status.clone())
+            .await
+            .map_err(|e| err("planning", &e, &sides.tap))?;
+        let mut batches = Vec::new();
+        while let Some(next) = stream.next().await {
+            batches.push(next.map_err(|e| err("planning", &e, &sides.tap))?);
+        }
+        let alias = pr.pair.to_string();
+        let emptied = take_records(&alias)
+            .into_iter()
+            .find(|m| m.contains("has been emptied"));
+        let mut plan = PairPlan {
+            pair: Some(pr.pair),
+            base_missing: pr.expect_base && !existed,
+            blocked: emptied.map(|m| Block::Emptied(m.replace(&alias, "this calendar"))),
+            ..PairPlan::default()
+        };
+        let mut lost = HashMap::new();
+        let mut kept = None;
+        for batch in batches {
+            if batch.stale_uids() > 0 {
+                // a mapping dropped from a run would flush the pair's rows: never run a pair without its mapping
+                continue;
+            }
+            for op in batch.items() {
+                self.describe(op, sides, pr, winner, &mut plan, &mut lost)
+                    .await;
+            }
+            kept = Some(batch);
+        }
+        if plan
+            .ops
+            .iter()
+            .any(|o| o.op == Op::Remove && o.flow == Flow::In)
+        {
+            plan.our_items = sides.a.list_items(ours_href).await.ok().map(|v| v.len());
+        }
+        Ok(Planned1 {
+            plan,
+            batch: kept,
+            lost,
+            status,
+        })
+    }
+
+    async fn describe(
+        &self,
+        op: &ItemOp,
+        sides: &Sides,
+        pr: &PairRun,
+        winner: Winner,
+        plan: &mut PairPlan,
+        lost: &mut HashMap<String, String>,
+    ) {
+        let p = |uid: &str, flow, op, title: String, detail: String| Planned {
+            pair: pr.pair,
+            uid: uid.to_owned(),
+            flow,
+            op,
+            title,
+            detail,
+        };
+        match op {
+            ItemOp::Write(w) => {
+                let (flow, source) = match w.target_side {
+                    Side::A => (Flow::In, &sides.b),
+                    Side::B => (Flow::Out, &sides.a),
+                };
+                let t = match &w.source.data {
+                    Some(d) => title(d),
+                    None => source
+                        .get_item(&w.source.state.version.href)
+                        .await
+                        .map(|(i, _)| title(&i))
+                        .unwrap_or_default(),
+                };
+                let how = match w.storage_write {
+                    StorageWrite::Create { .. } => Op::Add,
+                    StorageWrite::Update { .. } => Op::Change,
+                };
+                plan.ops
+                    .push(p(&w.source.state.uid, flow, how, t, String::new()));
+            }
+            ItemOp::Delete(d) => {
+                let (flow, st) = match d.side {
+                    Side::A => (Flow::In, &sides.a),
+                    Side::B => (Flow::Out, &sides.b),
+                };
+                // the title is read BEFORE the removal (it is gone afterwards)
+                let t = st
+                    .get_item(&d.target.href)
+                    .await
+                    .map(|(i, _)| title(&i))
+                    .unwrap_or_default();
+                plan.ops.push(p(&d.uid, flow, Op::Remove, t, String::new()));
+            }
+            ItemOp::Conflict { info } => {
+                // flow: the way the WINNING copy travels; the other side loses and its text is kept
+                let (flow, win, lose) = match winner {
+                    Winner::Ours => (Flow::Out, &info.a, &info.b),
+                    Winner::Theirs => (Flow::In, &info.b, &info.a),
+                };
+                lost.insert(win.state.uid.clone(), lose.data.as_str().to_owned());
+                plan.ops.push(p(
+                    &win.state.uid,
+                    flow,
+                    Op::Conflict,
+                    title(&win.data),
+                    format!("the other copy, \"{}\", lost", title(&lose.data)),
+                ));
+            }
+            ItemOp::StatusOnly(_) => {}
+        }
+    }
+}
+
+impl Engine for VEngine {
+    async fn discover(&self, ep: &Endpoints) -> Result<Discovered, EngineError> {
+        let sides = self.sides(ep, Arc::new(AtomicBool::new(false))).await?;
+        let (ours, theirs) = tokio::join!(
+            Self::listing(&sides.a, &sides.tap),
+            Self::listing(&sides.b, &sides.tap)
+        );
+        Ok(Discovered {
+            ours: ours?,
+            theirs: theirs?,
+        })
+    }
+
+    async fn plan(&self, run: &Run) -> Result<Vec<PairPlan>, EngineError> {
+        let sides = self
+            .sides(&run.endpoints, Arc::new(AtomicBool::new(false)))
+            .await?;
+        let (ours, theirs) = tokio::join!(
+            Self::listing(&sides.a, &sides.tap),
+            Self::listing(&sides.b, &sides.tap)
+        );
+        let (ours, theirs) = (ours?, theirs?);
+        let mut plans = Vec::new();
+        for pr in &run.pairs {
+            let found_theirs = theirs
+                .iter()
+                .find(|c| norm_href(&c.href) == norm_href(&pr.theirs_href));
+            let Some(found_theirs) = found_theirs else {
+                plans.push(PairPlan {
+                    pair: Some(pr.pair),
+                    blocked: Some(Block::Gone("the calendar is not at the provider".into())),
+                    ..PairPlan::default()
+                });
+                continue;
+            };
+            let found_ours = ours
+                .iter()
+                .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href));
+            match found_ours {
+                Some(o) => match self
+                    .plan_pair(&sides, pr, &o.href, &found_theirs.href, run.winner, false)
+                    .await
+                {
+                    Ok(p) => plans.push(p.plan),
+                    Err(e) if e.fault == Fault::Login => return Err(e),
+                    Err(e) => plans.push(PairPlan {
+                        pair: Some(pr.pair),
+                        blocked: Some(Block::Failed(e.message)),
+                        ..PairPlan::default()
+                    }),
+                },
+                None => {
+                    // our calendar does not exist yet: a preview writes nothing, not even an empty calendar.
+                    // Everything of theirs would be added to ours.
+                    let items = sides
+                        .b
+                        .get_all_items(&found_theirs.href)
+                        .await
+                        .map_err(|e| err("reading the calendar of theirs", &e, &sides.tap))?;
+                    let mut plan = PairPlan {
+                        pair: Some(pr.pair),
+                        ..PairPlan::default()
+                    };
+                    for it in items {
+                        if let Some(uid) = it.item.uid() {
+                            plan.ops.push(Planned {
+                                pair: pr.pair,
+                                uid,
+                                flow: Flow::In,
+                                op: Op::Add,
+                                title: title(&it.item),
+                                detail: String::new(),
+                            });
+                        }
+                    }
+                    plans.push(plan);
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
+        let stop = gate.stop_flag();
+        let sides = self.sides(&run.endpoints, stop.clone()).await?;
+        let (ours, theirs) = tokio::join!(
+            Self::listing(&sides.a, &sides.tap),
+            Self::listing(&sides.b, &sides.tap)
+        );
+        let (mut ours, theirs) = (ours?, theirs?);
+        let mut reports = Vec::new();
+        for pr in &run.pairs {
+            let report = |plan: PairPlan, outcome| PairReport {
+                plan,
+                outcome,
+                done: Vec::new(),
+            };
+            let blank = PairPlan {
+                pair: Some(pr.pair),
+                ..PairPlan::default()
+            };
+            if gate.stopped() {
+                reports.push(report(blank, Outcome::Stopped));
+                continue;
+            }
+            let Some(t) = theirs
+                .iter()
+                .find(|c| norm_href(&c.href) == norm_href(&pr.theirs_href))
+            else {
+                reports.push(report(
+                    blank,
+                    Outcome::Blocked(Block::Gone("the calendar is not at the provider".into())),
+                ));
+                continue;
+            };
+            // E6: our calendar is made, or verified, before every run
+            let ours_href = match ours
+                .iter()
+                .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href))
+            {
+                Some(o) => o.href.clone(),
+                None => match sides.a.create_collection(&pr.ours_href).await {
+                    Ok(_) => {
+                        let _ = sides
+                            .a
+                            .set_property(&pr.ours_href, Property::DisplayName, &pr.ours_name)
+                            .await;
+                        ours.push(DiscCal {
+                            href: pr.ours_href.clone(),
+                            name: pr.ours_name.clone(),
+                        });
+                        pr.ours_href.clone()
+                    }
+                    Err(e) => {
+                        if gate.stopped() {
+                            reports.push(report(blank, Outcome::Stopped));
+                        } else {
+                            reports.push(report(
+                                blank,
+                                Outcome::Blocked(Block::Failed(
+                                    err("making our calendar", &e, &sides.tap).message,
+                                )),
+                            ));
+                        }
+                        continue;
+                    }
+                },
+            };
+            let mut planned = match self
+                .plan_pair(&sides, pr, &ours_href, &t.href, run.winner, true)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) if e.fault == Fault::Login => return Err(e),
+                Err(e) => {
+                    reports.push(report(blank, Outcome::Blocked(Block::Failed(e.message))));
+                    continue;
+                }
+            };
+            if let Some(b) = planned.plan.blocked.clone() {
+                reports.push(report(planned.plan, Outcome::Blocked(b)));
+                continue;
+            }
+            if planned.plan.base_missing && pr.expect_base {
+                reports.push(report(planned.plan, Outcome::Blocked(Block::BaseMissing)));
+                continue;
+            }
+            if gate.stopped() {
+                reports.push(report(planned.plan, Outcome::Stopped));
+                continue;
+            }
+            if let Decision::Hold(why) = gate.decide(&planned.plan) {
+                reports.push(report(planned.plan, Outcome::Held(why)));
+                continue;
+            }
+            let Some(mut batch) = planned.batch.take() else {
+                reports.push(report(planned.plan, Outcome::Done));
+                continue;
+            };
+            resolve_batch(&mut batch, &KeepSide(run.winner));
+            let status = planned.status.clone().expect("created when executing");
+            let executor = Executor::new(sides.a.clone(), sides.b.clone(), status);
+            let result = executor.execute_batch(batch).await;
+            let mut errors: HashMap<String, String> = HashMap::new();
+            let mut pair_level: Option<String> = None;
+            match result {
+                Ok(list) => {
+                    for e in list {
+                        let text = e.to_string();
+                        let text = match std::error::Error::source(&e) {
+                            Some(src) => format!("{text} ({src:?})"),
+                            None => text,
+                        };
+                        let text: String = text.chars().take(400).collect();
+                        match error_uid(&text) {
+                            Some(uid) => {
+                                errors.insert(uid.to_owned(), text);
+                            }
+                            None => pair_level = pair_level.or(Some(text)),
+                        }
+                    }
+                }
+                Err(e) => {
+                    reports.push(report(
+                        planned.plan,
+                        Outcome::Blocked(Block::Failed(format!("the status file: {e}"))),
+                    ));
+                    continue;
+                }
+            }
+            // an operation refused by the stop flag did not happen and is no failure
+            let stopped_now = stop.load(Ordering::SeqCst);
+            let mut done = Vec::new();
+            for op in &planned.plan.ops {
+                let error = errors.get(&op.uid).cloned();
+                if stopped_now && error.as_deref().is_some_and(|t| t.contains(STOPPED_TEXT)) {
+                    continue;
+                }
+                done.push(Done {
+                    planned: op.clone(),
+                    lost: (op.op == Op::Conflict)
+                        .then(|| planned.lost.get(&op.uid).cloned())
+                        .flatten(),
+                    error,
+                });
+            }
+            let outcome = if stopped_now {
+                Outcome::Stopped
+            } else if let Some(text) = pair_level.filter(|_| done.is_empty()) {
+                Outcome::Blocked(Block::Failed(text))
+            } else {
+                Outcome::Done
+            };
+            reports.push(PairReport {
+                plan: planned.plan,
+                outcome,
+                done,
+            });
+        }
+        let backoff = sides.tap.busy().map(|retry_after| Backoff { retry_after });
+        Ok(Report {
+            pairs: reports,
+            backoff,
+            requests: sides.tap.requests(),
+        })
+    }
+}
