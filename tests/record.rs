@@ -390,3 +390,50 @@ async fn the_rules_of_the_record_hold_in_the_database_itself() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn the_database_connection_uses_tls_and_trusts_only_the_given_ca() {
+    use calg::record::Record;
+    use std::path::Path;
+    let (_pg, port) = pg::Pg::start_tls();
+    let tls = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pg/tls");
+    let addr = format!("host=localhost port={port} user=calg dbname=postgres sslmode=require");
+
+    // the right CA: the whole record works over TLS, and the session really is encrypted
+    let rec = Record::connect(&addr, Some(&tls.join("ca.pem"))).expect("connect");
+    rec.migrate().await.expect("migrate over TLS");
+    let c = rec.client().await.expect("client");
+    let ssl: bool = c
+        .query_one(
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .expect("pg_stat_ssl")
+        .get(0);
+    assert!(ssl, "the session is not encrypted");
+    drop(c);
+
+    // another CA: the server's certificate is refused
+    let other = Record::connect(&addr, Some(&tls.join("other.pem"))).expect("builds");
+    assert!(
+        other.client().await.is_err(),
+        "a certificate of another CA was accepted"
+    );
+
+    // the right CA but another server name: refused (the name is checked)
+    let named = addr.replace("host=localhost", "host=127.0.0.1");
+    let by_ip = Record::connect(&named, Some(&tls.join("ca.pem"))).expect("builds");
+    assert!(
+        by_ip.client().await.is_err(),
+        "a certificate for another name was accepted"
+    );
+
+    // TLS demanded and no CA given: refused at once, never a quiet plain connection
+    let err = Record::connect(&addr, None).err().expect("refused");
+    assert!(err.reason.contains("CALG_DATABASE_CA"), "{}", err.reason);
+
+    // a CA file without a certificate
+    let empty = tempfile::NamedTempFile::new().expect("file");
+    assert!(Record::connect(&addr, Some(empty.path())).is_err());
+}

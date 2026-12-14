@@ -772,7 +772,7 @@ async fn sign_in_checks_the_signature_and_every_claim() {
 /// A restart of the service: a new process would hold nothing in memory, so a second service, a second sign-in
 /// handler and a second database pool are made over the same database. Returns its address and its engine.
 async fn restart(w: &World, db: &str) -> (String, Arc<Scripted>) {
-    let rec = Record::connect(&w._pg.conninfo(db)).expect("connect again");
+    let rec = Record::connect(&w._pg.conninfo(db), None).expect("connect again");
     let engine = Arc::new(Scripted::default());
     let svc = Service::new(
         rec.clone(),

@@ -36,12 +36,17 @@ calg serve --database "host=/run/postgresql user=calg dbname=calg" --declaration
   --oidc-issuer https://id.example.org --oidc-client calg-page
 ```
 
-* **Record** (PostgreSQL, migrations embedded and run at start): people, connections, calendars, pairs, traffic. Connections arrive `proposed` from the declaration (`people.<name>.external.<key>`); pairs are proposed from discovery; declared pairs are locked and carry their `why`. The declaration is read at start and again whenever the file changes (the kernel tells, nothing polls).
+* **Record** (PostgreSQL, migrations embedded and run at start): people, connections, calendars, pairs, traffic, sessions and open previews (a restart keeps both). With `--database-ca <pem>` the connection uses TLS, trusts only that CA and checks the server name (what libpq calls `verify-full`); without it the connection is plain, and a `sslmode=require` without a CA is refused. Connections arrive `proposed` from the declaration (`people.<name>.external.<key>`); pairs are proposed from discovery; declared pairs are locked and carry their `why`. The declaration is read at start and again whenever the file changes (the kernel tells, nothing polls).
 * **Engine** (vstorage, pimsync's core): one pair and one status file (`--status-dir/<pair id>.status`) per calendar pair; a live pair whose status file is gone stops with a reason and returns through a preview. Our side wins conflicts, the losing text is kept in the traffic row. A calendar emptied on one side holds the pair; more removals on our side than the person's rule allows (default more than 10 events, or more than 10 % of a calendar that holds at least 20 events) hold it too.
 * **Mail rule**: no invitation or cancellation ever leaves our server because of a sync. Every event written to either side carries `SCHEDULE-AGENT=CLIENT` on every ATTENDEE and ORGANIZER, every delete carries `Schedule-Reply: F`. `tests/e2e.rs` proves it against Stalwart 1.2.4 with a mail sink.
 * **Sign-in**: OpenID Connect authorization code with PKCE, public client (no secret), no password route. The session cookie is HttpOnly, Secure, SameSite=Strict; every write needs an `Origin` equal to `--public-url`.
 * **Secrets**: only files under `--credentials` (`ours/<person>` for the account on our server, one file named by the connection's reference for each outside account), read when a run needs them, never logged, never stored in the record.
+* **Discovery** lists only event calendars: one PROPFIND of `supported-calendar-component-set` per collection; a collection that names a component set without VEVENT (Reminders, a task list) is skipped. A collection whose answer is unclear is kept.
 * **Page**: build `web/` (`npm ci && npm run build`) and compile with `--features page` to embed it; without the feature the binary serves the API only and `cargo test` needs no Node.
+
+## Release
+
+A pushed tag `vX.Y.Z` (it must equal the version in `Cargo.toml` and point at a commit of `main`) starts `.forgejo/workflows/release.yml` on a `linux` runner. It runs `scripts/release.sh`, which builds inside the `Dockerfile` (the page with Node, then the binary with `--features page`, then a `debian:bookworm-slim` image that carries only the binary and `libsqlite3`), and publishes to the Forgejo of `corbet-cal`: the container image `forge.corbet.ch/corbet-cal/calg:X.Y.Z` in the registry, and the binary `calg-x86_64-linux-gnu` with its `SHA256SUMS` as a generic package `calg/X.Y.Z`. A version that is already published is refused. `scripts/release.sh --build` builds both without publishing (a rehearsal). Nothing else triggers a release, and nothing here deploys: the deployment declares the image by version and digest.
 
 ## Tests
 

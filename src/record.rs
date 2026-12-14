@@ -322,25 +322,71 @@ pub struct NewConnection<'a> {
     pub pairs: &'a [NewPair],
 }
 
+/// The client side of TLS to the database: only the given CA is trusted, the server name is checked.
+fn tls_config(ca: &std::path::Path) -> Res<rustls::ClientConfig> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    let mut n = 0;
+    for cert in CertificateDer::pem_file_iter(ca)
+        .map_err(|e| Refusal::invalid(format!("database CA {}: {e}", ca.display())))?
+    {
+        let cert =
+            cert.map_err(|e| Refusal::invalid(format!("database CA {}: {e}", ca.display())))?;
+        roots
+            .add(cert)
+            .map_err(|e| Refusal::invalid(format!("database CA {}: {e}", ca.display())))?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(Refusal::invalid(format!(
+            "database CA {}: no certificate in the file",
+            ca.display()
+        )));
+    }
+    // the classical suites are all a PostgreSQL server offers
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Refusal::invalid(format!("TLS: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 #[derive(Clone)]
 pub struct Record {
     pool: Pool,
 }
 
 impl Record {
-    /// Connects with a libpq style string or URL (`host=/run/pg dbname=calg user=calg`).
-    pub fn connect(conninfo: &str) -> Res<Record> {
+    /// Connects with a libpq style string or URL (`host=/run/pg dbname=calg user=calg`). Without `ca` (or with
+    /// `sslmode=disable`, or no sslmode and no `ca`) the connection is plain; with `ca`, the file holds the PEM certificates that sign the
+    /// server's certificate, and the server must present one valid for the host name (what libpq calls
+    /// `verify-full`). A `sslmode=require` without a `ca` is refused: no silent downgrade.
+    pub fn connect(conninfo: &str, ca: Option<&std::path::Path>) -> Res<Record> {
+        use tokio_postgres::config::SslMode;
         let cfg: tokio_postgres::Config = conninfo
             .parse()
             .map_err(|e| Refusal::invalid(format!("database address: {e}")))?;
-        let mgr = Manager::from_config(
-            cfg,
-            tokio_postgres::NoTls,
-            ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
-            },
-        );
-        let pool = Pool::builder(mgr).max_size(8).build().map_err(pool_err)?;
+        let mc = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        let mode = cfg.get_ssl_mode();
+        let pool = match (mode, ca) {
+            (SslMode::Disable, _) | (SslMode::Prefer, None) => {
+                Pool::builder(Manager::from_config(cfg, tokio_postgres::NoTls, mc))
+            }
+            (_, Some(ca)) => {
+                let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config(ca)?);
+                Pool::builder(Manager::from_config(cfg, tls, mc))
+            }
+            (_, None) => {
+                return Err(Refusal::invalid(
+                    "the database address requires TLS (sslmode) but no CA file is given (CALG_DATABASE_CA)",
+                ));
+            }
+        };
+        let pool = pool.max_size(8).build().map_err(pool_err)?;
         Ok(Record { pool })
     }
 

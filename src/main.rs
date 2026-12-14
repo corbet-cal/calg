@@ -33,6 +33,9 @@ struct ServeArgs {
     /// A PostgreSQL connection string, for example "host=/run/postgresql user=calg dbname=calg"
     #[arg(long, env = "CALG_DATABASE")]
     database: String,
+    /// PEM file with the CA of the database server; the connection then uses TLS and checks the server name
+    #[arg(long, env = "CALG_DATABASE_CA")]
+    database_ca: Option<PathBuf>,
     /// The declaration (people.<name>) as JSON; reloaded when the file changes
     #[arg(long, env = "CALG_DECLARATION")]
     declaration: PathBuf,
@@ -133,6 +136,7 @@ fn main() -> ExitCode {
         let cfg = calg::serve::Config {
             listen: a.listen,
             database: a.database,
+            database_ca: a.database_ca,
             declaration: a.declaration,
             status_dir: a.status_dir,
             credentials: a.credentials,

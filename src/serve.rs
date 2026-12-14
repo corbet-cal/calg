@@ -25,9 +25,12 @@ use crate::vengine::{self, VEngine};
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
-    /// A PostgreSQL connection string (host, user, dbname, ...); the password, if any, comes from the
-    /// environment (`PGPASSWORD`) or a password file, never from this text when it is logged.
+    /// A PostgreSQL connection string (host, user, dbname, password, sslmode ...). The password is part of
+    /// the string (tokio-postgres does not read `PGPASSWORD`), so a deployment keeps the whole string in a
+    /// secret; it is never logged.
     pub database: String,
+    /// PEM file with the certificates that sign the database server's certificate (TLS to the database); none = plain.
+    pub database_ca: Option<PathBuf>,
     pub declaration: PathBuf,
     /// One status file per calendar pair lives here (M5).
     pub status_dir: PathBuf,
@@ -219,7 +222,7 @@ async fn sync_declaration(svc: &Service<VEngine, FileWiring>, decl: &Declaration
 
 pub async fn serve(cfg: Config) -> Result<(), String> {
     vengine::init_logging();
-    let rec = Record::connect(&cfg.database).map_err(|e| e.reason)?;
+    let rec = Record::connect(&cfg.database, cfg.database_ca.as_deref()).map_err(|e| e.reason)?;
     rec.migrate()
         .await
         .map_err(|e| format!("the migrations: {}", e.reason))?;

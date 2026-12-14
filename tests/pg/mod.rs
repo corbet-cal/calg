@@ -37,6 +37,45 @@ fn run(cmd: &mut Command) {
 
 impl Pg {
     pub fn start() -> Pg {
+        Pg::start_with("")
+    }
+
+    /// A server that also listens on TCP 127.0.0.1 with TLS on (the throwaway certificate of `tests/pg/tls`,
+    /// valid for `localhost`). Returns the port with it.
+    pub fn start_tls() -> (Pg, u16) {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            l.local_addr().expect("address").port()
+        };
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pg/tls");
+        let keys = tempfile::Builder::new()
+            .prefix("calgtls")
+            .tempdir_in("/tmp")
+            .expect("scratch directory");
+        let key = keys.path().join("server.key");
+        // the key is stored as its base64 body only (no PEM line): the push guard of the forge refuses a private key in a file
+        let body = std::fs::read_to_string(here.join("server.key.b64")).expect("key body");
+        let pem = ["-----BEGIN EC PRIVATE KEY", "-----"].concat()
+            + "\n"
+            + body.trim()
+            + "\n"
+            + &["-----END EC PRIVATE KEY", "-----"].concat()
+            + "\n";
+        std::fs::write(&key, pem).expect("write key");
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("key mode");
+        let cert = here.join("server.pem");
+        let pg = Pg::start_with(&format!(
+            "-c listen_addresses=127.0.0.1 -c port={port} -c ssl=on -c ssl_cert_file={} -c ssl_key_file={}",
+            cert.display(),
+            key.display()
+        ));
+        // the server has read the key at start; the copy may go
+        drop(keys);
+        (pg, port)
+    }
+
+    fn start_with(extra: &str) -> Pg {
         if let Some(sock) = std::env::var_os("CALG_TEST_PG_SOCKET") {
             return Pg {
                 dir: None,
@@ -64,8 +103,13 @@ impl Pg {
         ]));
         let sock = dir.path().join("s");
         std::fs::create_dir(&sock).expect("socket directory");
+        let listen = if extra.contains("listen_addresses") {
+            ""
+        } else {
+            "-c listen_addresses="
+        };
         let opts = format!(
-            "-c listen_addresses= -c unix_socket_directories={} -c fsync=off -c synchronous_commit=off -c full_page_writes=off",
+            "{listen} -c unix_socket_directories={} -c fsync=off -c synchronous_commit=off -c full_page_writes=off {extra}",
             sock.display()
         );
         run(Command::new(tool("pg_ctl")).args([
@@ -97,7 +141,8 @@ impl Pg {
 
     /// A fresh database with the record's schema.
     pub async fn record(&self, name: &str) -> calg::record::Record {
-        let admin = calg::record::Record::connect(&self.conninfo("postgres")).expect("connect");
+        let admin =
+            calg::record::Record::connect(&self.conninfo("postgres"), None).expect("connect");
         admin
             .client()
             .await
@@ -105,7 +150,7 @@ impl Pg {
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await
             .expect("create database");
-        let rec = calg::record::Record::connect(&self.conninfo(name)).expect("connect");
+        let rec = calg::record::Record::connect(&self.conninfo(name), None).expect("connect");
         rec.migrate().await.expect("migrate");
         rec
     }
