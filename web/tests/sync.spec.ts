@@ -89,6 +89,7 @@ test("a declared pair is locked and explained; a held pair offers Review", async
 
 test("Stop, Resume through a preview, and STOP ALL", async ({ page }) => {
   const icloud = page.locator('tr[data-conn="icloud"]');
+  await expect(page.getByText("a change already being sent completes")).toBeVisible();
   await icloud.getByRole("button", { name: "Stop" }).click();
   await expect(icloud.getByTestId("state-icloud")).toHaveText("stopped");
   await icloud.getByRole("button", { name: "Resume" }).click();
