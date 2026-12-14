@@ -2,7 +2,7 @@
 //! source (bearer `kpr_` token; PUT destinations REPLACES the list; PATCH settings takes a subset of keys;
 //! a destination must be writable). It records every request so tests can prove what calg sent.
 #![allow(dead_code)]
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -76,7 +76,10 @@ impl State {
 
 fn respond(code: u16, body: &Value) -> String {
     let b = body.to_string();
-    format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+    format!(
+        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    )
 }
 
 fn handle(st: &mut State, method: &str, path: &str, auth: &str, body: &str) -> (u16, Value) {

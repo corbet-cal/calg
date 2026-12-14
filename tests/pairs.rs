@@ -1,6 +1,6 @@
 //! Two-way pairs: one calendar of our server and one of a provider, synced both ways.
 mod common;
-use calg::{load_declaration, run, Client, Options};
+use calg::{Client, Options, load_declaration, run};
 use common::*;
 use std::collections::BTreeMap;
 
@@ -129,10 +129,11 @@ fn a_pair_that_lost_one_direction_is_reported_and_restored_and_the_interface_rul
     let r = run(&api(&f), &d, opt(true, None)).unwrap();
     assert_eq!(r.changes.len(), 1, "{:?}", r.changes);
     assert!(r.changes[0].contains("mapping missing: Admin (owner@icloud.example) -> admin"));
-    assert!(r
-        .notices
-        .iter()
-        .any(|n| n.contains("left alone") && n.contains("Networking")));
+    assert!(
+        r.notices
+            .iter()
+            .any(|n| n.contains("left alone") && n.contains("Networking"))
+    );
     run(&api(&f), &d, opt(false, None)).unwrap();
     let m = maps(&f);
     assert!(m.contains(&pair("i1", "s1")), "restored");

@@ -1,5 +1,5 @@
 mod common;
-use calg::{load_declaration, run, Client, Options};
+use calg::{Client, Options, load_declaration, run};
 use common::*;
 use std::collections::BTreeMap;
 
@@ -366,23 +366,31 @@ fn a_wrong_token_is_a_clear_error() {
 
 #[test]
 fn declaration_validation() {
-    assert!(load_declaration(DECL, &BTreeMap::new())
-        .unwrap_err()
-        .to_string()
-        .contains("@ICLOUD_LOGIN@"));
+    assert!(
+        load_declaration(DECL, &BTreeMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("@ICLOUD_LOGIN@")
+    );
     let typo = r#"{"accounts":{"a":{"provider":"caldav","login":"x"}},"settings":[{"account":"a","set":{"excludeEventNam":false}}]}"#;
-    assert!(load_declaration(typo, &BTreeMap::new())
-        .unwrap_err()
-        .to_string()
-        .contains("not one Keeper accepts"));
+    assert!(
+        load_declaration(typo, &BTreeMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("not one Keeper accepts")
+    );
     let ty = r#"{"accounts":{"a":{"provider":"caldav","login":"x"}},"settings":[{"account":"a","set":{"excludeEventName":"no"}}]}"#;
-    assert!(load_declaration(ty, &BTreeMap::new())
-        .unwrap_err()
-        .to_string()
-        .contains("wrong type"));
+    assert!(
+        load_declaration(ty, &BTreeMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("wrong type")
+    );
     let acct = r#"{"accounts":{},"mappings":[{"from":{"account":"z"},"to":[{"account":"z"}]}]}"#;
-    assert!(load_declaration(acct, &BTreeMap::new())
-        .unwrap_err()
-        .to_string()
-        .contains("not declared"));
+    assert!(
+        load_declaration(acct, &BTreeMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("not declared")
+    );
 }

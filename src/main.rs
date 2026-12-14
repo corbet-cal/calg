@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use calg::{load_declaration, run, Client, Options};
+use calg::{Client, Options, load_declaration, run};
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

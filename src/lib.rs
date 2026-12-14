@@ -17,9 +17,9 @@
 //! * `only` limits an `apply` or `check` to one named pair (the first live test of a new setup), and resolves only
 //!   that pair's two calendars.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Keeper's own per-calendar settings that a declaration may set (the PATCH body of
@@ -443,17 +443,17 @@ pub fn run(api: &Client, d: &Declaration, opt: Options) -> Result<Report> {
 
     // 3. Resolve everything before the first write, so a typo changes nothing.
     let only = opt.only.as_deref();
-    if let Some(o) = only {
-        if !d.pairs.iter().any(|p| p.name == o) {
-            bail!(
-                "--only {o:?} names no declared pair; the pairs are: {}",
-                d.pairs
-                    .iter()
-                    .map(|p| p.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+    if let Some(o) = only
+        && !d.pairs.iter().any(|p| p.name == o)
+    {
+        bail!(
+            "--only {o:?} names no declared pair; the pairs are: {}",
+            d.pairs
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // what each calendar must hold, merged from the account-wide blocks and from its pair
@@ -461,21 +461,17 @@ pub fn run(api: &Client, d: &Declaration, opt: Options) -> Result<Report> {
     let mut merge = |id: &str, set: &BTreeMap<String, Value>, who: &str| -> Result<()> {
         let slot = declared.entry(id.to_string()).or_default();
         for (k, v) in set {
-            if let Some(prev) = slot.get(k) {
-                if prev != v {
-                    bail!("{who}: setting {k} of {id} is declared twice with different values");
-                }
+            if let Some(prev) = slot.get(k)
+                && prev != v
+            {
+                bail!("{who}: setting {k} of {id} is declared twice with different values");
             }
             slot.insert(k.clone(), v.clone());
         }
         Ok(())
     };
 
-    for p in d
-        .pairs
-        .iter()
-        .filter(|p| only.map_or(true, |o| o == p.name))
-    {
+    for p in d.pairs.iter().filter(|p| only.is_none_or(|o| o == p.name)) {
         let one = |side: &Side| -> Result<(String, String)> {
             let sel = Selector {
                 account: side.account.clone(),
