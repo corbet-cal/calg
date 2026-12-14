@@ -20,6 +20,7 @@
 pub mod activity;
 pub mod auth;
 pub mod b64;
+pub mod components;
 pub mod dav;
 pub mod decl;
 pub mod declare;

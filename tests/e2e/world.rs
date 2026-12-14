@@ -113,6 +113,20 @@ impl Server {
         assert!(code < 300, "make calendar {name}: {code} {body}");
     }
 
+    /// A collection that holds reminders only (VTODO): a calendar by its resource type, not for events.
+    pub fn mkcal_reminders(&self, name: &str) {
+        let path = self.href(name);
+        let set = "<C:supported-calendar-component-set><C:comp name='VTODO'/></C:supported-calendar-component-set>";
+        let (code, body) = if self.mkcol {
+            self.call("MKCOL", &path, &[("Content-Type", "application/xml")], &format!(
+                "<D:mkcol xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'><D:set><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>{name}</D:displayname>{set}</D:prop></D:set></D:mkcol>"))
+        } else {
+            self.call("MKCALENDAR", &path, &[("Content-Type", "application/xml")], &format!(
+                "<?xml version='1.0'?><mkcalendar xmlns='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'><set><prop><displayname>{name}</displayname>{set}</prop></set></mkcalendar>"))
+        };
+        assert!(code < 300, "make reminders list {name}: {code} {body}");
+    }
+
     pub fn put(&self, cal: &str, uid: &str, ics: &str) -> u16 {
         let (c, b) = self.call(
             "PUT",

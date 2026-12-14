@@ -979,3 +979,35 @@ async fn an_idle_run_costs_a_handful_of_requests() {
         idle.requests
     );
 }
+
+/// S5: discovery lists the collections that can hold events; a reminders list (VTODO only) is left out, on both
+/// servers, and an event calendar next to it stays.
+#[tokio::test]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn discovery_skips_collections_that_cannot_hold_events() {
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let (events, todos) = (world::unique("evt"), world::unique("todo"));
+    for s in [&ours, &theirs] {
+        s.mkcal(&events);
+        s.mkcal_reminders(&todos);
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let found = VEngine::new(dir.path())
+        .discover(&world::endpoints())
+        .await
+        .expect("discover");
+    for (side, s, list) in [
+        ("ours", &ours, &found.ours),
+        ("theirs", &theirs, &found.theirs),
+    ] {
+        let norm = |h: &str| calg::vengine::norm_href(h);
+        assert!(
+            list.iter().any(|c| norm(&c.href) == norm(&s.href(&events))),
+            "{side}: the event calendar is listed: {list:?}"
+        );
+        assert!(
+            list.iter().all(|c| norm(&c.href) != norm(&s.href(&todos))),
+            "{side}: the reminders list is left out: {list:?}"
+        );
+    }
+}

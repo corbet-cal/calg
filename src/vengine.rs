@@ -17,6 +17,8 @@ use std::{
 use call::id::PairId;
 use call::slots::g::{Flow, Op, Planned};
 use futures_util::StreamExt;
+use http_body_util::BodyExt;
+use tower_service::Service;
 use vstorage::{
     DiscoveryMode,
     base::{Item, Storage},
@@ -34,6 +36,7 @@ use vstorage::{
     },
 };
 
+use crate::components;
 use crate::dav::{self, STOPPED_TEXT, Tap};
 use crate::engine::{
     Access, Backoff, Block, Decision, DiscCal, Discovered, Done, Endpoints, Engine, EngineError,
@@ -347,6 +350,73 @@ impl VEngine {
             .collect())
     }
 
+    /// Leaves out the collections that cannot hold events (S5): one PROPFIND of `supported-calendar-component-set`
+    /// per collection, through the same guarded HTTP client. A collection stays whenever the server does not say
+    /// (a refusal, a 3xx, no property): only a named set without VEVENT leaves a collection out. A server that
+    /// is busy or unreachable makes the discovery fail, so that no calendar is judged on a broken answer.
+    async fn events_only(
+        access: &Access,
+        tap: &Arc<Tap>,
+        cals: Vec<DiscCal>,
+    ) -> Result<Vec<DiscCal>, EngineError> {
+        let base: http::Uri = access
+            .url
+            .parse()
+            .map_err(|e| EngineError::other(format!("the address {:?}: {e}", access.url)))?;
+        let (scheme, authority) = (
+            base.scheme_str().unwrap_or("https").to_owned(),
+            base.authority().map(|a| a.to_string()).unwrap_or_default(),
+        );
+        let mut client = dav::guarded(access, Arc::new(AtomicBool::new(false)), tap.clone());
+        let mut out = Vec::with_capacity(cals.len());
+        for cal in cals {
+            let url = if cal.href.contains("://") {
+                cal.href.clone()
+            } else {
+                format!("{scheme}://{authority}{}", cal.href)
+            };
+            let req = http::Request::builder()
+                .method("PROPFIND")
+                .uri(&url)
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml; charset=utf-8")
+                .body(components::REQUEST.to_owned())
+                .map_err(|e| EngineError::other(format!("reading the calendar kind: {e}")))?;
+            futures_util::future::poll_fn(|cx| client.poll_ready(cx))
+                .await
+                .map_err(|e| err("reading the calendar kind", &e, tap))?;
+            let resp = client
+                .call(req)
+                .await
+                .map_err(|e| err("reading the calendar kind", &e, tap))?;
+            let status = resp.status().as_u16();
+            if status == 429 || (500..600).contains(&status) {
+                return Err(err(
+                    "reading the calendar kind",
+                    &format!("the server answered {status}"),
+                    tap,
+                ));
+            }
+            let holds = if status == 207 {
+                let body = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| err("reading the calendar kind", &e, tap))?
+                    .to_bytes();
+                std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(components::holds_events)
+            } else {
+                None
+            };
+            if holds != Some(false) {
+                out.push(cal);
+            }
+        }
+        Ok(out)
+    }
+
     /// The pair's StoragePair: one mapping, explicit hrefs, the fixed settings (S5).
     fn storage_pair(
         sides: &Sides,
@@ -519,6 +589,11 @@ impl Engine for VEngine {
         let (ours, theirs) = tokio::join!(
             Self::listing(&sides.a, &sides.tap),
             Self::listing(&sides.b, &sides.tap)
+        );
+        // only collections that hold events count: no reminders, no notes (S5)
+        let (ours, theirs) = tokio::join!(
+            Self::events_only(&ep.ours, &sides.tap, ours?),
+            Self::events_only(&ep.theirs, &sides.tap, theirs?)
         );
         Ok(Discovered {
             ours: ours?,
