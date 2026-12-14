@@ -201,3 +201,51 @@ pub const DECL: &str = r#"{
     {"from": {"account": "ours", "calendar": "Calendar"}, "to": [{"account": "icloud", "calendar": "Corbet"}]}
   ]
 }"#;
+
+impl State {
+    /// The two-way world: an iCloud account with three calendars (the third still has its old name `Blocks`) and
+    /// our server with three writable calendars of the same purposes.
+    pub fn pairs_world() -> State {
+        let mut st = State {
+            accounts: vec![
+                json!({"id":"a1","provider":"icloud","accountIdentifier":"owner@icloud.example","email":null,"needsReauthentication":false}),
+                json!({"id":"a2","provider":"caldav","accountIdentifier":"owner@ours.example","email":null,"needsReauthentication":false}),
+            ],
+            ..State::default()
+        };
+        for (id, name, acct) in [
+            ("i1", "Admin", "owner@icloud.example"),
+            ("i2", "Networking", "owner@icloud.example"),
+            ("i3", "Blocks", "owner@icloud.example"),
+            ("s1", "admin", "owner@ours.example"),
+            ("s2", "networking", "owner@ours.example"),
+            ("s3", "focus", "owner@ours.example"),
+        ] {
+            st.cals.push(Cal {
+                id: id.into(),
+                name: name.into(),
+                account: acct.into(),
+                writable: true,
+                settings: default_settings(),
+            });
+        }
+        st
+    }
+}
+
+/// Two pairs that exist and one (`focus`) whose provider calendar has not been renamed yet.
+pub const PAIRS: &str = r#"{
+  "user": "owner",
+  "accounts": {
+    "ours":   {"provider": "caldav",  "login": "owner@ours.example"},
+    "icloud": {"provider": "icloud",  "login": "@ICLOUD_LOGIN@"}
+  },
+  "pairs": [
+    {"name": "admin",      "server": {"account": "ours", "calendar": "admin"},      "provider": {"account": "icloud", "calendar": "Admin"},
+     "set": {"excludeEventName": false, "excludeEventDescription": false, "excludeEventLocation": false}},
+    {"name": "networking", "server": {"account": "ours", "calendar": "networking"}, "provider": {"account": "icloud", "calendar": "Networking"},
+     "set": {"excludeEventName": false, "excludeEventDescription": false, "excludeEventLocation": false}},
+    {"name": "focus",      "server": {"account": "ours", "calendar": "focus"},      "provider": {"account": "icloud", "calendar": "Focus"},
+     "set": {"excludeEventName": false, "excludeEventDescription": false, "excludeEventLocation": false}}
+  ]
+}"#;

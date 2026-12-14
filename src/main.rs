@@ -8,7 +8,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "calg",
-    about = "Make the Keeper sync app hold a declaration of which calendars are copied into which"
+    about = "Make the Keeper sync app hold a declaration of which calendars are copied into which, and of calendar pairs synced both ways"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,6 +37,9 @@ struct Args {
     /// Fill @NAME@ from the first line of a file: NAME=PATH
     #[arg(long = "set-file", value_name = "NAME=PATH")]
     set_file: Vec<String>,
+    /// Limit the run to ONE declared pair (by its name): only its two calendars are looked up and changed
+    #[arg(long, value_name = "PAIR")]
+    only: Option<String>,
 }
 
 fn go(cmd: Cmd) -> Result<(bool, bool)> {
@@ -54,7 +57,14 @@ fn go(cmd: Cmd) -> Result<(bool, bool)> {
     let d = load_declaration(&json, &values)?;
     let token = std::fs::read_to_string(&a.token_file).context("reading the token file")?;
     let token = token.lines().next().unwrap_or("").trim().to_string();
-    let rep = run(&Client::new(&a.url, &token), &d, Options { check })?;
+    let rep = run(
+        &Client::new(&a.url, &token),
+        &d,
+        Options {
+            check,
+            only: a.only.clone(),
+        },
+    )?;
     for c in &rep.changes {
         println!("{} {c}", if check { "drift:" } else { "changed:" });
     }
@@ -62,7 +72,10 @@ fn go(cmd: Cmd) -> Result<(bool, bool)> {
         println!("notice: {n}");
     }
     if rep.changes.is_empty() {
-        println!("no change: Keeper holds the declaration");
+        match &d.user {
+            Some(u) => println!("no change: Keeper holds the declaration of {u}"),
+            None => println!("no change: Keeper holds the declaration"),
+        }
     }
     Ok((!rep.changes.is_empty(), check))
 }

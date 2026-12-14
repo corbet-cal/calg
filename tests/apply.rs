@@ -37,11 +37,27 @@ fn api(f: &Fake) -> Client {
 fn check_writes_nothing_apply_converges_and_a_second_apply_is_silent() {
     let f = start(State::world());
     // 6 settings (Home, Work: three keys each) + 3 (Calendar) + 3 mappings
-    let r = run(&api(&f), &decl(), Options { check: true }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: true,
+            only: None,
+        },
+    )
+    .unwrap();
     assert_eq!(r.changes.len(), 12, "{:?}", r.changes);
     assert!(writes(&f).is_empty(), "check must not write");
 
-    let r = run(&api(&f), &decl(), Options { check: false }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     assert_eq!(r.changes.len(), 12);
     assert_eq!(
         maps(&f),
@@ -49,7 +65,15 @@ fn check_writes_nothing_apply_converges_and_a_second_apply_is_silent() {
     );
 
     let before = writes(&f).len();
-    let r = run(&api(&f), &decl(), Options { check: false }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     assert!(r.changes.is_empty(), "{:?}", r.changes);
     assert_eq!(
         writes(&f).len(),
@@ -67,7 +91,15 @@ fn only_the_declared_keys_are_sent_and_only_when_they_differ() {
     f.state.lock().unwrap().cals[0]
         .settings
         .insert("excludeEventName".into(), serde_json::json!(false));
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     let w = writes(&f);
     let home = w
         .iter()
@@ -85,7 +117,15 @@ fn only_the_declared_keys_are_sent_and_only_when_they_differ() {
 #[test]
 fn what_a_person_made_in_the_interface_survives_an_apply() {
     let f = start(State::world());
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     {
         // somebody, in the web interface: an extra mapping from a declared source to an undeclared place,
         // a mapping of an undeclared calendar, and a changed undeclared setting
@@ -96,7 +136,15 @@ fn what_a_person_made_in_the_interface_survives_an_apply() {
             .settings
             .insert("excludeEventName".into(), serde_json::json!(false));
     }
-    let r = run(&api(&f), &decl(), Options { check: true }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: true,
+            only: None,
+        },
+    )
+    .unwrap();
     assert!(
         r.changes.is_empty(),
         "undeclared things are not drift: {:?}",
@@ -110,7 +158,15 @@ fn what_a_person_made_in_the_interface_survives_an_apply() {
         r.notices
     );
     // an apply with nothing declared missing writes nothing, so the extras stay
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     let m = maps(&f);
     assert!(
         m.contains(&pair("c1", "c5")) && m.contains(&pair("c3", "c4")),
@@ -125,17 +181,41 @@ fn what_a_person_made_in_the_interface_survives_an_apply() {
 #[test]
 fn a_replacing_put_still_keeps_the_interface_mapping_when_a_declared_one_is_restored() {
     let f = start(State::world());
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     {
         // somebody deleted the declared Home -> Apple and added Home -> Calendar
         let mut s = f.state.lock().unwrap();
         s.maps.remove(&pair("c1", "c4"));
         s.maps.insert(pair("c1", "c5"));
     }
-    let r = run(&api(&f), &decl(), Options { check: true }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: true,
+            only: None,
+        },
+    )
+    .unwrap();
     assert_eq!(r.changes.len(), 1, "{:?}", r.changes);
     assert!(r.changes[0].starts_with("mapping missing: Home"));
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     let m = maps(&f);
     assert!(m.contains(&pair("c1", "c4")), "declared mapping restored");
     assert!(
@@ -147,11 +227,27 @@ fn a_replacing_put_still_keeps_the_interface_mapping_when_a_declared_one_is_rest
 #[test]
 fn a_declared_setting_changed_in_the_interface_is_reported_then_restored_on_apply() {
     let f = start(State::world());
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     f.state.lock().unwrap().cals[0]
         .settings
         .insert("excludeEventName".into(), serde_json::json!(true));
-    let r = run(&api(&f), &decl(), Options { check: true }).unwrap();
+    let r = run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: true,
+            only: None,
+        },
+    )
+    .unwrap();
     assert_eq!(r.changes.len(), 1);
     assert!(r.changes[0].contains("Home") && r.changes[0].contains("excludeEventName"));
     assert_eq!(
@@ -159,7 +255,15 @@ fn a_declared_setting_changed_in_the_interface_is_reported_then_restored_on_appl
         serde_json::json!(true),
         "check restored nothing"
     );
-    run(&api(&f), &decl(), Options { check: false }).unwrap();
+    run(
+        &api(&f),
+        &decl(),
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap();
     assert_eq!(
         f.state.lock().unwrap().cals[0].settings["excludeEventName"],
         serde_json::json!(false)
@@ -174,9 +278,16 @@ fn the_echo_guard_refuses_a_calendar_that_is_both_source_and_destination() {
                   {"from":{"account":"ours","calendar":"Calendar"},"to":[{"account":"icloud","calendar":"Corbet"}]}]}"#;
     // iCloud as a whole is a source, and Corbet (iCloud) is a destination: a copy of our own entry would travel on
     let d = load_declaration(bad, &BTreeMap::new()).unwrap();
-    let e = run(&api(&f), &d, Options { check: false })
-        .unwrap_err()
-        .to_string();
+    let e = run(
+        &api(&f),
+        &d,
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("echo guard"), "{e}");
     assert!(writes(&f).is_empty(), "refused before the first write");
 }
@@ -185,9 +296,16 @@ fn the_echo_guard_refuses_a_calendar_that_is_both_source_and_destination() {
 fn unknown_account_or_calendar_changes_nothing_and_says_what_exists() {
     let f = start(State::world());
     let d = load_declaration(&DECL.replace("\"Apple\"", "\"Nowhere\""), &vals()).unwrap();
-    let e = run(&api(&f), &d, Options { check: false })
-        .unwrap_err()
-        .to_string();
+    let e = run(
+        &api(&f),
+        &d,
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         e.contains("no calendar named \"Nowhere\"") && e.contains("Apple"),
         "{e}"
@@ -198,9 +316,16 @@ fn unknown_account_or_calendar_changes_nothing_and_says_what_exists() {
         &[("ICLOUD_LOGIN".to_string(), "other@x.example".to_string())].into(),
     )
     .unwrap();
-    let e = run(&api(&f), &d, Options { check: false })
-        .unwrap_err()
-        .to_string();
+    let e = run(
+        &api(&f),
+        &d,
+        Options {
+            check: false,
+            only: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("connect it in the web interface first"), "{e}");
 }
 
@@ -210,7 +335,15 @@ fn a_read_only_destination_is_refused_by_keeper_and_reported() {
     f.state.lock().unwrap().cals[3].writable = false;
     let e = format!(
         "{:#}",
-        run(&api(&f), &decl(), Options { check: false }).unwrap_err()
+        run(
+            &api(&f),
+            &decl(),
+            Options {
+                check: false,
+                only: None
+            }
+        )
+        .unwrap_err()
     );
     assert!(e.contains("400"), "{e}");
 }
@@ -221,7 +354,10 @@ fn a_wrong_token_is_a_clear_error() {
     let e = run(
         &Client::new(&f.url, "kpr_wrong"),
         &decl(),
-        Options { check: true },
+        Options {
+            check: true,
+            only: None,
+        },
     )
     .unwrap_err()
     .to_string();

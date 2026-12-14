@@ -9,7 +9,13 @@
 //!   the union of what exists and what is declared, so a mapping somebody made in the web interface survives.
 //! * Only the settings keys a declaration names are written, one request per calendar with only the keys whose
 //!   value differs.
-//! * An echo guard refuses a declaration in which one calendar is both a destination and a source.
+//! * A declared PAIR (one calendar of our server, one calendar of a provider, synced both ways) makes the two
+//!   rules A to B and B to A. Keeper itself never copies a copy (its copies carry an id that its own ingest skips),
+//!   so a pair is safe; calg keeps a structural guard on top: a calendar belongs to at most ONE pair, the two sides
+//!   are in two different accounts, a pair calendar is in no one-way rule, and in the one-way `mappings` a
+//!   calendar may still not be both a source and a destination.
+//! * `only` limits an `apply` or `check` to one named pair (the first live test of a new setup), and resolves only
+//!   that pair's two calendars.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -76,6 +82,27 @@ impl SettingsDecl {
     }
 }
 
+/// One side of a pair: a calendar of a declared account, by name.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Side {
+    pub account: String,
+    pub calendar: String,
+}
+
+/// A calendar of our server and the calendar of a provider that has the same purpose, synced both ways.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairDecl {
+    /// Short name of the pair (`admin`, `focus`), unique; `--only NAME` limits a run to this pair.
+    pub name: String,
+    pub server: Side,
+    pub provider: Side,
+    /// Keeper settings written on BOTH calendars of the pair (each one is the source of its own copies).
+    #[serde(default)]
+    pub set: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MappingDecl {
@@ -86,11 +113,34 @@ pub struct MappingDecl {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
+    /// The person whose Keeper login (API token) this declaration is for; shown in the report, nothing else.
+    #[serde(default)]
+    pub user: Option<String>,
     pub accounts: BTreeMap<String, AccountDecl>,
     #[serde(default)]
     pub settings: Vec<SettingsDecl>,
     #[serde(default)]
+    pub pairs: Vec<PairDecl>,
+    #[serde(default)]
     pub mappings: Vec<MappingDecl>,
+}
+
+fn check_set(set: &BTreeMap<String, Value>) -> Result<()> {
+    for (k, v) in set {
+        let ok = if BOOL_KEYS.contains(&k.as_str()) {
+            v.is_boolean()
+        } else if STRING_KEYS.contains(&k.as_str()) {
+            v.is_string()
+        } else if LIST_KEYS.contains(&k.as_str()) {
+            v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+        } else {
+            bail!("setting {k} is not one Keeper accepts (or one a declaration may set)");
+        };
+        if !ok {
+            bail!("setting {k} has the wrong type");
+        }
+    }
+    Ok(())
 }
 
 /// Parse and validate a declaration, filling `@NAME@` placeholders from `values` (a login that is private
@@ -120,21 +170,9 @@ pub fn load_declaration(json: &str, values: &BTreeMap<String, String>) -> Result
     }
     let d: Declaration = serde_json::from_str(&text).context("reading the declaration")?;
     for s in &d.settings {
-        for (k, v) in &s.set {
-            let ok = if BOOL_KEYS.contains(&k.as_str()) {
-                v.is_boolean()
-            } else if STRING_KEYS.contains(&k.as_str()) {
-                v.is_string()
-            } else if LIST_KEYS.contains(&k.as_str()) {
-                v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
-            } else {
-                bail!("setting {k} is not one Keeper accepts (or one a declaration may set)");
-            };
-            if !ok {
-                bail!("setting {k} has the wrong type");
-            }
-        }
+        check_set(&s.set)?;
     }
+    check_pairs(&d)?;
     let selectors: Vec<Selector> = d
         .settings
         .iter()
@@ -156,6 +194,58 @@ pub fn load_declaration(json: &str, values: &BTreeMap<String, String>) -> Result
         }
     }
     Ok(d)
+}
+
+/// The static rules of pairs: names are unique, both accounts declared and different, a calendar is in one pair
+/// only, and no pair calendar is also named by a one-way mapping.
+fn check_pairs(d: &Declaration) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut used: BTreeSet<(String, String)> = BTreeSet::new();
+    for p in &d.pairs {
+        if p.name.is_empty() || !names.insert(p.name.clone()) {
+            bail!("pair name {:?} is empty or used twice", p.name);
+        }
+        check_set(&p.set).with_context(|| format!("pair {}", p.name))?;
+        for side in [&p.server, &p.provider] {
+            if !d.accounts.contains_key(&side.account) {
+                bail!(
+                    "pair {} names the account {:?}, which is not declared",
+                    p.name,
+                    side.account
+                );
+            }
+            if !used.insert((side.account.clone(), side.calendar.clone())) {
+                bail!(
+                    "pair {}: calendar {:?} of {:?} is already in another pair (a calendar has ONE partner)",
+                    p.name,
+                    side.calendar,
+                    side.account
+                );
+            }
+        }
+        if p.server.account == p.provider.account {
+            bail!(
+                "pair {}: both sides are in the account {:?}; a pair joins our server and a provider",
+                p.name,
+                p.server.account
+            );
+        }
+    }
+    for m in &d.mappings {
+        for sel in std::iter::once(&m.from).chain(m.to.iter()) {
+            for (a, c) in &used {
+                if *a == sel.account
+                    && (sel.calendar.as_deref() == Some(c.as_str())
+                        || (sel.calendar.is_none() && !sel.except.contains(c)))
+                {
+                    bail!(
+                        "calendar {c:?} of {a:?} is in a pair and also in a one-way mapping; a pair calendar is in no other rule"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Keeper's `/api/v1` over HTTP with a bearer API token.
@@ -216,6 +306,9 @@ impl Client {
 pub struct Options {
     /// Only report; write nothing.
     pub check: bool,
+    /// Limit the run to the pair of this name: only its two calendars are resolved, and nothing else is
+    /// read or written (no account-wide settings, no one-way mappings).
+    pub only: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -349,50 +442,123 @@ pub fn run(api: &Client, d: &Declaration, opt: Options) -> Result<Report> {
     }
 
     // 3. Resolve everything before the first write, so a typo changes nothing.
-    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for m in &d.mappings {
-        let from = resolve(&m.from, d, &cals)?;
-        let mut to = Vec::new();
-        for t in &m.to {
-            to.extend(resolve(t, d, &cals)?);
-        }
-        for (sid, _) in &from {
-            for (did, _) in &to {
-                if sid == did {
-                    bail!("a calendar cannot be copied into itself ({})", name_of(sid));
-                }
-                wanted.entry(sid.clone()).or_default().insert(did.clone());
-            }
-        }
-    }
-    // Echo guard: a destination must never also be a source, or copies would be copied on.
-    let dests: BTreeSet<&String> = wanted.values().flatten().collect();
-    for sid in wanted.keys() {
-        if dests.contains(sid) {
+    let only = opt.only.as_deref();
+    if let Some(o) = only {
+        if !d.pairs.iter().any(|p| p.name == o) {
             bail!(
-                "echo guard: {} is both a source and a destination in this declaration; use a separate calendar for the copies",
-                name_of(sid)
+                "--only {o:?} names no declared pair; the pairs are: {}",
+                d.pairs
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     }
-    let mut settings_plan: Vec<(String, Map<String, Value>)> = Vec::new();
-    for sd in &d.settings {
-        for (id, _) in resolve(&sd.selector(), d, &cals)? {
-            let now = api.get(&format!("/api/v1/calendars/{id}/settings"))?;
-            let mut diff = Map::new();
-            for (k, want) in &sd.set {
-                let cur = now.get(k).cloned().unwrap_or(Value::Null);
-                if !same(&cur, want) {
-                    rep.changes.push(format!(
-                        "settings of {}: {k} is {cur}, declared {want}",
-                        name_of(&id)
-                    ));
-                    diff.insert(k.clone(), want.clone());
+    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // what each calendar must hold, merged from the account-wide blocks and from its pair
+    let mut declared: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut merge = |id: &str, set: &BTreeMap<String, Value>, who: &str| -> Result<()> {
+        let slot = declared.entry(id.to_string()).or_default();
+        for (k, v) in set {
+            if let Some(prev) = slot.get(k) {
+                if prev != v {
+                    bail!("{who}: setting {k} of {id} is declared twice with different values");
                 }
             }
-            if !diff.is_empty() {
-                settings_plan.push((id, diff));
+            slot.insert(k.clone(), v.clone());
+        }
+        Ok(())
+    };
+
+    for p in d
+        .pairs
+        .iter()
+        .filter(|p| only.map_or(true, |o| o == p.name))
+    {
+        let one = |side: &Side| -> Result<(String, String)> {
+            let sel = Selector {
+                account: side.account.clone(),
+                calendar: Some(side.calendar.clone()),
+                except: vec![],
+            };
+            Ok(resolve(&sel, d, &cals)
+                .with_context(|| format!("pair {}", p.name))?
+                .remove(0))
+        };
+        let (sid, _) = one(&p.server)?;
+        let (pid, _) = one(&p.provider)?;
+        if sid == pid {
+            bail!("pair {}: both sides are the same calendar", p.name);
+        }
+        // the two rules of the pair: Keeper's PUT takes them as two separate calls
+        wanted.entry(sid.clone()).or_default().insert(pid.clone());
+        wanted.entry(pid.clone()).or_default().insert(sid.clone());
+        merge(&sid, &p.set, &format!("pair {}", p.name))?;
+        merge(&pid, &p.set, &format!("pair {}", p.name))?;
+    }
+
+    if only.is_none() {
+        // One-way rules (a source and a destination that are never both): the old guard stays for these.
+        let mut oneway: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for m in &d.mappings {
+            let from = resolve(&m.from, d, &cals)?;
+            let mut to = Vec::new();
+            for t in &m.to {
+                to.extend(resolve(t, d, &cals)?);
             }
+            for (sid, _) in &from {
+                for (did, _) in &to {
+                    if sid == did {
+                        bail!("a calendar cannot be copied into itself ({})", name_of(sid));
+                    }
+                    oneway.entry(sid.clone()).or_default().insert(did.clone());
+                }
+            }
+        }
+        // Echo guard: in one-way rules a destination must never also be a source, or copies would be copied on.
+        // (A declared pair is the one place where a calendar is both; Keeper keeps those apart by event id.)
+        let dests: BTreeSet<&String> = oneway.values().flatten().collect();
+        for sid in oneway.keys() {
+            if dests.contains(sid) {
+                bail!(
+                    "echo guard: {} is both a source and a destination in the one-way mappings; declare the two calendars as a pair, or use a separate calendar for the copies",
+                    name_of(sid)
+                );
+            }
+        }
+        for (sid, ds) in oneway {
+            if wanted.contains_key(&sid) || ds.iter().any(|x| wanted.contains_key(x)) {
+                bail!(
+                    "{} is in a pair and also in a one-way mapping; a pair calendar is in no other rule",
+                    name_of(&sid)
+                );
+            }
+            wanted.entry(sid).or_default().extend(ds);
+        }
+        for sd in &d.settings {
+            for (id, _) in resolve(&sd.selector(), d, &cals)? {
+                merge(&id, &sd.set, "settings")?;
+            }
+        }
+    }
+
+    let mut settings_plan: Vec<(String, Map<String, Value>)> = Vec::new();
+    for (id, want_set) in &declared {
+        let now = api.get(&format!("/api/v1/calendars/{id}/settings"))?;
+        let mut diff = Map::new();
+        for (k, want) in want_set {
+            let cur = now.get(k).cloned().unwrap_or(Value::Null);
+            if !same(&cur, want) {
+                rep.changes.push(format!(
+                    "settings of {}: {k} is {cur}, declared {want}",
+                    name_of(id)
+                ));
+                diff.insert(k.clone(), want.clone());
+            }
+        }
+        if !diff.is_empty() {
+            settings_plan.push((id.clone(), diff));
         }
     }
     let mut mapping_plan: Vec<(String, Vec<String>)> = Vec::new();
