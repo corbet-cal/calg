@@ -4,6 +4,10 @@ project = "calg"
 [render]
 render_schema = 3
 
+# The one check-shell: a native toolchain and the libraries the build scripts find through pkg-config (the engine's
+# sqlite3-src needs a system SQLite; the runner has no pkg-config of its own).
+[check_shell]
+
 # Formatting, Clippy with warnings denied and the tests. The end-to-end tests (tests/e2e.rs) are #[ignore]d and run
 # by hand through tests/e2e/run.sh; the page (web/) is built by the release, not here.
 [checks.test]

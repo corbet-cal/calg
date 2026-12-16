@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "86b5c2744d14df69a788e8e63af602e22ce407e794557bbf08b78227f893e978",
+  "manifest_sha256": "62e6283134dffa730d1f1e28e847193e37d81246b3263085f358f0d0e69e7f46",
   "jobs": {
     "verify": {
       "job": "verify",
