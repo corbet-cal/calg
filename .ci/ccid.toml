@@ -8,15 +8,21 @@ render_schema = 3
 # sqlite3-src needs a system SQLite; the runner has no pkg-config of its own).
 [check_shell]
 
-# Formatting, Clippy with warnings denied and the tests. The end-to-end tests (tests/e2e.rs) are #[ignore]d and run
-# by hand through tests/e2e/run.sh; the page (web/) is built by the release, not here.
-[checks.test]
+# Formatting and Clippy with warnings denied. The tests start a PostgreSQL of their own (tests/pg), so they run inside
+# `nix shell` with the PostgreSQL the tests document; the end-to-end tests (tests/e2e.rs) are #[ignore]d and run by hand
+# through tests/e2e/run.sh. The page (web/) is built by the release, not here.
+[checks.lint]
 kind = "cargo"
+actions = ["fmt", "clippy"]
+
+[checks.test]
+kind = "commands"
+commands = [["nix", "shell", "nixpkgs#postgresql_17", "--command", "cargo", "test", "--locked"]]
 
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test"]
+checks = ["lint", "test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
