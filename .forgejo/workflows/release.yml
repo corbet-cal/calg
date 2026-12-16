@@ -1,8 +1,9 @@
 # The release of calg, maintained by hand (it is not rendered from .ci/ccid.toml).
 # It runs ONLY when a version tag (vX.Y.Z or vX.Y.Z-pre) is pushed: no run on a push to a branch, a pull request or a
 # schedule. The tag is the deliberate act; compiling happens once, here, when we ship. The job builds the page, then
-# the binary (`--features page`), and publishes the binary and the container image to the Forgejo registry of the
-# organisation. Everything it does is in scripts/release.sh; the job token is the only credential it holds.
+# the binary (`--features page`), and publishes both the binary and its SHA256SUMS as assets of the tag's Forgejo
+# release; the image is made by the deploying side from that release. Everything it does is in scripts/release.sh;
+# the job token is the only credential it holds.
 name: release
 on:
   push:

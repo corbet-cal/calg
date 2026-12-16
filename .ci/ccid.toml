@@ -27,4 +27,4 @@ workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
 [surface]
-keep = { ".forgejo/workflows/release.yml" = "the release of calg, run by hand-pushed version tags; it publishes the binary and the container image" }
+keep = { ".forgejo/workflows/release.yml" = "the release of calg, run by hand-pushed version tags; it publishes the binary and its checksums as release assets" }

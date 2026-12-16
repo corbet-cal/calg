@@ -50,7 +50,7 @@ calg serve --database "host=/run/postgresql user=calg dbname=calg" --declaration
 
 ## Release
 
-A pushed tag `vX.Y.Z` (it must equal the version in `Cargo.toml` and point at a commit of `main`) starts `.forgejo/workflows/release.yml` on a `linux` runner. It runs `scripts/release.sh`, which builds inside the `Dockerfile` (the page with Node, then the binary with `--features page`, then a `debian:bookworm-slim` image that carries only the binary and `libsqlite3`), and publishes to the Forgejo of `corbet-cal`: the container image `forge.corbet.ch/corbet-cal/calg:X.Y.Z` in the registry, and the binary `calg-x86_64-linux-gnu` with its `SHA256SUMS` as a generic package `calg/X.Y.Z`. A version that is already published is refused. `scripts/release.sh --build` builds both without publishing (a rehearsal). Nothing else triggers a release, and nothing here deploys: the deployment declares the image by version and digest.
+A pushed tag `vX.Y.Z` (it must equal the version in `Cargo.toml` and point at a commit of `main`) starts `.forgejo/workflows/release.yml` on a `linux` runner. It runs `scripts/release.sh`, which builds the page (Node) and the binary (`cargo build --release --locked --features page`, in the check-shell of the ci run) and publishes a Forgejo release of the tag with two assets: `calg-x86_64-linux-gnu` and its `SHA256SUMS`. A version that is already published is refused. There is no container image here: the deploying side (nixcal) takes the release by its checksum and adds the runtime (SQLite, the CA bundle) as the image `corbet/calg:X.Y.Z`. `scripts/release.sh --build` builds without publishing (a rehearsal). Nothing else triggers a release, and nothing here deploys.
 
 ## Tests
 
