@@ -12,9 +12,10 @@ use std::{
 
 use calg::auth::{Auth, Oidc};
 use calg::engine::Scripted;
+use calg::grants::Grants;
 use calg::http::{self, App};
 use calg::record::Record;
-use calg::service::{NoServers, Service, Settings};
+use calg::service::{EndpointError, NoServers, Service, Settings, Wiring};
 use call::convention::agent::Context;
 use call::convention::envelope::{Actor, Cause};
 use call::convention::external::External;
@@ -101,30 +102,58 @@ async fn call(
     .expect("client")
 }
 
+/// No servers (the scripted engine needs none), but the person's sign-in is the real one.
+struct WithGrants(Arc<Grants>);
+
+impl Wiring for WithGrants {
+    async fn endpoints(
+        &self,
+        person: &str,
+        conn: &calg::record::ConnRow,
+    ) -> Result<calg::engine::Endpoints, EndpointError> {
+        NoServers.endpoints(person, conn).await
+    }
+    async fn signin(&self, person: &call::id::PersonId) -> Option<String> {
+        self.0.needs_signin(person).await
+    }
+    fn home(&self, person: &str) -> String {
+        NoServers.home(person)
+    }
+}
+
 struct World {
     base: String,
     idp: String,
     provider: idp::Idp,
-    svc: Service<Arc<Scripted>, NoServers>,
+    svc: Service<Arc<Scripted>, WithGrants>,
     engine: Arc<Scripted>,
     rec: Record,
+    grants: Arc<Grants>,
+    _keys: tempfile::TempDir,
     _pg: pg::Pg,
+}
+
+/// The key that seals the kept sign-ins: 32 bytes, in a file of the credentials directory.
+const GRANT_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+fn grants_of(rec: &Record, auth: &Arc<Auth>) -> (Arc<Grants>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("credentials directory");
+    std::fs::write(dir.path().join("grant-key"), format!("{GRANT_KEY}\n")).expect("key file");
+    (
+        Arc::new(Grants::new(
+            rec.clone(),
+            auth.clone(),
+            dir.path().join("grant-key"),
+        )),
+        dir,
+    )
 }
 
 async fn world(db: &str) -> World {
     let pg = pg::Pg::start();
     let rec = pg.record(db).await;
     let engine = Arc::new(Scripted::default());
-    let svc = Service::new(
-        rec.clone(),
-        engine.clone(),
-        NoServers,
-        Settings {
-            timers: false,
-            ..Settings::default()
-        },
-    );
-    let provider = idp::start("alice").await;
+    let provider = idp::start_mail("alice", "alice@corbet.example").await;
     let idp = provider.base.clone();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -140,9 +169,21 @@ async fn world(db: &str) -> World {
     )
     // a key set is read again at once for an unknown kid, so a rotation shows in the test
     .keys_reread(Duration::ZERO);
+    let auth = Arc::new(auth);
+    let (grants, keys) = grants_of(&rec, &auth);
+    let svc = Service::new(
+        rec.clone(),
+        engine.clone(),
+        WithGrants(grants.clone()),
+        Settings {
+            timers: false,
+            ..Settings::default()
+        },
+    );
     let app = http::router(App {
         svc: svc.clone(),
-        auth: Arc::new(auth),
+        auth,
+        grants: Some(grants.clone()),
         origin: base.clone(),
     });
     tokio::spawn(async move { axum::serve(l, app).await });
@@ -153,6 +194,8 @@ async fn world(db: &str) -> World {
         svc,
         engine,
         rec,
+        grants,
+        _keys: keys,
         _pg: pg,
     }
 }
@@ -817,6 +860,7 @@ async fn restart(w: &World, db: &str) -> (String, Arc<Scripted>) {
     let app = http::router(App {
         svc,
         auth: Arc::new(auth),
+        grants: None,
         origin: base.clone(),
     });
     tokio::spawn(async move { axum::serve(l, app).await });
@@ -947,4 +991,95 @@ async fn a_restart_keeps_the_session_and_the_open_preview() {
     .await
     .expect("old session");
     assert!(w.rec.session_get("old").await.expect("get").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sign_in_keeps_the_persons_own_sign_in_sealed_and_the_page_says_when_it_is_gone() {
+    use calg::engine::BearerError;
+    let w = world("http_grant").await;
+    let alice = w.rec.person("alice").await.expect("person");
+    assert!(w.rec.grant_get(&alice).await.expect("grant").is_none());
+
+    // the page asks for the refresh token (offline_access) and for the claim that names the mailbox (profile)
+    let r = call("GET", format!("{}/auth/login", w.base), vec![], None).await;
+    let to = r.header("location").expect("location");
+    assert!(
+        to.contains("scope=openid%20profile%20offline_access"),
+        "{to}"
+    );
+
+    let cookie = sign_in(&w).await;
+    let me = |cookie: String| {
+        let base = w.base.clone();
+        async move { call("GET", format!("{base}/api/me"), h(&cookie, &base), None).await }
+    };
+    assert_eq!(me(cookie.clone()).await.json()["signin"], Value::Null);
+
+    // the record holds the provider's refresh token, sealed: not in clear anywhere in the row
+    let row = w
+        .rec
+        .grant_get(&alice)
+        .await
+        .expect("grant")
+        .expect("a row");
+    assert!(row.ok);
+    assert_eq!(row.account.as_deref(), Some("alice@corbet.example"));
+    let token = w
+        .provider
+        .current_refresh_token()
+        .expect("the provider's token");
+    assert!(
+        !row.sealed
+            .windows(token.len())
+            .any(|x| x == token.as_bytes()),
+        "the refresh token is not in the row in clear"
+    );
+    let key = calg::grants::Sealer::from_text(GRANT_KEY).expect("key");
+    assert_eq!(
+        key.open(&alice.to_string(), &row.sealed).expect("opens"),
+        token.as_bytes()
+    );
+
+    // the access token of the sign-in is used while it holds: the provider is not asked
+    w.grants.access(&alice).await.expect("a token");
+    assert_eq!(w.provider.refresh_counts(), (0, 0));
+
+    // the provider takes the grant away: the next renewal is refused, the person is told
+    w.provider.revoke_all();
+    w.grants.invalidate(&alice);
+    let gone = w.grants.access(&alice).await.expect_err("refused");
+    assert!(matches!(gone, BearerError::SignIn(_)), "{gone:?}");
+    let shown = me(cookie.clone()).await.json();
+    assert!(
+        shown["signin"]
+            .as_str()
+            .is_some_and(|s| s.contains("no longer accepts your sign-in")),
+        "the page says why: {shown}"
+    );
+    // ... and a new sign-in clears it
+    let cookie = sign_in(&w).await;
+    assert_eq!(me(cookie.clone()).await.json()["signin"], Value::Null);
+    w.grants.invalidate(&alice);
+    w.grants.access(&alice).await.expect("a renewed token");
+    assert_eq!(w.provider.refresh_counts().0, 2, "one refused, one renewed");
+
+    // a provider that sends no refresh token still signs the person in to the page; what was kept stays as it is
+    w.provider.no_refresh_tokens();
+    let before = w
+        .rec
+        .grant_get(&alice)
+        .await
+        .expect("grant")
+        .expect("row")
+        .sealed;
+    let r = callback_reply(&w).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    let after = w
+        .rec
+        .grant_get(&alice)
+        .await
+        .expect("grant")
+        .expect("row")
+        .sealed;
+    assert_eq!(before, after);
 }

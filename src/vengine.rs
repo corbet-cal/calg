@@ -37,7 +37,7 @@ use vstorage::{
 };
 
 use crate::components;
-use crate::dav::{self, STOPPED_TEXT, Tap};
+use crate::dav::{self, SIGNIN_TEXT, STOPPED_TEXT, Tap};
 use crate::engine::{
     Access, Backoff, Block, Decision, DiscCal, Discovered, Done, Endpoints, Engine, EngineError,
     Fault, Gate, Outcome, PairPlan, PairReport, PairRun, Report, Run, Start, Winner,
@@ -187,7 +187,9 @@ pub fn norm_href(h: &str) -> String {
 }
 
 fn fault_of(text: &str) -> Fault {
-    if text.contains("401") || text.to_ascii_lowercase().contains("unauthorized") {
+    if text.contains(SIGNIN_TEXT) {
+        Fault::SignIn
+    } else if text.contains("401") || text.to_ascii_lowercase().contains("unauthorized") {
         Fault::Login
     } else if text.contains("429")
         || ["500", "502", "503", "504"]
@@ -204,6 +206,19 @@ fn err(prefix: &str, e: &dyn std::fmt::Debug, tap: &Tap) -> EngineError {
     let text = format!("{prefix}: {e:?}");
     let text: String = text.chars().take(400).collect();
     let mut fault = fault_of(&text);
+    if fault == Fault::SignIn {
+        // the person reads the reason, not the library's wrapping of it
+        let why = text
+            .split(SIGNIN_TEXT)
+            .nth(1)
+            .and_then(|r| r.strip_prefix(": "))
+            .map_or("", |r| r.split(['"', '\\']).next().unwrap_or(""));
+        return EngineError {
+            fault,
+            message: why.to_owned(),
+            retry_after: None,
+        };
+    }
     let retry_after = match tap.busy() {
         Some(r) => {
             fault = Fault::Busy;
@@ -289,7 +304,7 @@ impl VEngine {
                 Err(e) => {
                     let e = err("connecting", &e, &tap);
                     // a refused login is the same in every mode
-                    if e.fault == Fault::Login {
+                    if e.fault.refused() {
                         return Err(e);
                     }
                     first.get_or_insert(e);
@@ -632,7 +647,7 @@ impl Engine for VEngine {
                     .await
                 {
                     Ok(p) => plans.push(p.plan),
-                    Err(e) if e.fault == Fault::Login => return Err(e),
+                    Err(e) if e.fault.refused() => return Err(e),
                     Err(e) => plans.push(PairPlan {
                         pair: Some(pr.pair),
                         blocked: Some(Block::Failed(e.message)),
@@ -750,7 +765,7 @@ impl Engine for VEngine {
                 .await
             {
                 Ok(p) => p,
-                Err(e) if e.fault == Fault::Login => return Err(e),
+                Err(e) if e.fault.refused() => return Err(e),
                 Err(e) => {
                     reports.push(report(blank, Outcome::Blocked(Block::Failed(e.message))));
                     continue;

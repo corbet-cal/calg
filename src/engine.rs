@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
@@ -46,13 +47,33 @@ pub enum Start {
     Context,
 }
 
-/// A CalDAV server and the login to it.
+/// Why a bearer token could not be had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BearerError {
+    /// The person's sign-in is gone (the provider refused the refresh, or there never was one): only the person
+    /// can fix it, by signing in again. Retrying does not help.
+    SignIn(String),
+    /// The provider could not be reached or answered with an error: a later try may work.
+    Unavailable(String),
+}
+
+/// A source of bearer tokens for one server: the person's own sign-in with the identity provider. It is asked
+/// before EVERY request of the guarded client, so a token is renewed in the middle of a long run.
+pub trait Bearer: Send + Sync + fmt::Debug + 'static {
+    fn token(&self) -> Pin<Box<dyn Future<Output = Result<Secret, BearerError>> + Send + '_>>;
+    /// The server answered 401 to the token it was given: forget it, so the next request asks the provider.
+    fn rejected(&self) {}
+}
+
+/// A CalDAV server and the login to it: a user and a password (HTTP Basic), or, when `bearer` is set, the token
+/// the source hands out (`user` and `secret` are then not used).
 #[derive(Clone, Debug)]
 pub struct Access {
     pub url: String,
     pub start: Start,
     pub user: String,
     pub secret: Secret,
+    pub bearer: Option<Arc<dyn Bearer>>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +219,16 @@ pub enum Fault {
     Busy,
     /// The login is refused.
     Login,
+    /// The person's sign-in with the identity provider is gone; only signing in again helps.
+    SignIn,
     Other,
+}
+
+impl Fault {
+    /// The server or the identity provider turned the credentials down: no other mode of discovery will help.
+    pub fn refused(self) -> bool {
+        matches!(self, Fault::Login | Fault::SignIn)
+    }
 }
 
 #[derive(Clone, Debug)]

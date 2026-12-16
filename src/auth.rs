@@ -5,6 +5,10 @@
 //! (its PKCE verifier and nonce, ten minutes) lives in memory: a restart in the middle of one means signing in
 //! again.
 //!
+//! The same sign-in yields the person's refresh token (scope `offline_access`; Pocket ID gives a public client one
+//! whenever the client may use the refresh grant) and a first access token for our server: [`Auth::finish`] hands
+//! them to `grants`, which keeps the refresh token sealed and renews the access token (`Auth::refresh`).
+//!
 //! The ID token is verified in full (OpenID Connect Core 3.1.3.7): its signature against the provider's JWKS
 //! (read from the discovery document, read again once when the token names a key the cached set lacks), then
 //! issuer, audience, expiry and nonce.
@@ -35,6 +39,36 @@ impl Oidc {
     pub fn redirect(&self) -> String {
         format!("{}/auth/callback", self.public_url.trim_end_matches('/'))
     }
+}
+
+/// What the token endpoint handed out.
+#[derive(Clone, Debug, Default)]
+pub struct Tokens {
+    /// The access token (for our server; calg never reads it).
+    pub access: Option<String>,
+    /// The refresh token: with every use the provider may hand out a new one.
+    pub refresh: Option<String>,
+    /// Seconds the access token holds (a short default when the provider does not say).
+    pub expires_in: u64,
+}
+
+/// A finished sign-in.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    /// The person (`preferred_username`).
+    pub name: String,
+    /// The mailbox the provider names for the person (the claim `mailbox`), when it does.
+    pub account: Option<String>,
+    pub tokens: Tokens,
+}
+
+/// Why a refresh did not give a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshError {
+    /// The provider refuses the refresh token for good (`invalid_grant`): the person signs in again.
+    Rejected(String),
+    /// The provider could not be reached or failed: a later try may work.
+    Unavailable(String),
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +119,25 @@ fn form_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// The tokens of a token endpoint's answer (strings only; an empty one is none).
+fn tokens_of(v: &serde_json::Value) -> Tokens {
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Tokens {
+        access: text("access_token"),
+        refresh: text("refresh_token"),
+        expires_in: v
+            .get("expires_in")
+            .and_then(|x| x.as_u64())
+            .filter(|n| *n > 0)
+            .unwrap_or(300),
+    }
 }
 
 fn now_secs() -> u64 {
@@ -204,16 +257,16 @@ impl Auth {
             p.authorization,
             form_encode(&oidc.client_id),
             form_encode(&oidc.redirect()),
-            form_encode("openid profile"),
+            form_encode("openid profile offline_access"),
             form_encode(&state),
             form_encode(&nonce),
             form_encode(&challenge),
         ))
     }
 
-    /// Finishes the sign-in: the code for a token, the token checked, the user name returned.
+    /// Finishes the sign-in: the code for tokens, the ID token checked, the person and their tokens returned.
     /// Blocking.
-    pub fn finish(&self, code: &str, state: &str) -> Result<String, String> {
+    pub fn finish(&self, code: &str, state: &str) -> Result<Signed, String> {
         let oidc = self.oidc.as_ref().ok_or("sign-in is not configured")?;
         let p = self.discover()?;
         let pending = self
@@ -246,6 +299,7 @@ impl Auth {
             .map_err(|e| format!("the identity provider: {e}"))?;
         let v: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("the identity provider: {e}"))?;
+        let tokens = tokens_of(&v);
         let token = v
             .get("id_token")
             .and_then(|t| t.as_str())
@@ -279,7 +333,70 @@ impl Auth {
         if name.is_empty() {
             return Err("the token names no user".into());
         }
-        Ok(name.to_owned())
+        Ok(Signed {
+            name: name.to_owned(),
+            account: Some(text("mailbox").to_owned()).filter(|m| !m.is_empty()),
+            tokens,
+        })
+    }
+
+    /// Renews the person's access token with their refresh token (the refresh grant of a public client: no
+    /// secret). A refusal that is final is told from a provider that is unwell. Blocking.
+    pub fn refresh(&self, refresh_token: &str) -> Result<Tokens, RefreshError> {
+        let oidc = self
+            .oidc
+            .as_ref()
+            .ok_or_else(|| RefreshError::Unavailable("sign-in is not configured".into()))?;
+        let p = self.discover().map_err(RefreshError::Unavailable)?;
+        // an error status is an answer here: its body says whether the grant is gone
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut resp = agent
+            .post(&p.token)
+            .send_form([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", &oidc.client_id),
+            ])
+            .map_err(|e| RefreshError::Unavailable(format!("the identity provider: {e}")))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| RefreshError::Unavailable(format!("the identity provider: {e}")))?;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if status == 200 {
+            let t = tokens_of(&v);
+            return if t.access.is_some() {
+                Ok(t)
+            } else {
+                Err(RefreshError::Unavailable(
+                    "the identity provider sent no access token".into(),
+                ))
+            };
+        }
+        let error = v.get("error").and_then(|e| e.as_str()).unwrap_or("");
+        // `invalid_grant`: revoked, expired, reused, or the account is disabled; `access_denied`: the person
+        // may no longer use this client (Pocket ID checks the user's groups at every refresh)
+        if (status == 400 && error == "invalid_grant")
+            || (status == 403 && error == "access_denied")
+        {
+            Err(RefreshError::Rejected(
+                "the identity provider no longer accepts your sign-in".into(),
+            ))
+        } else {
+            Err(RefreshError::Unavailable(format!(
+                "the identity provider answered {status}{}",
+                if error.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({error})")
+                }
+            )))
+        }
     }
 
     /// The token's claims, when its signature holds against the provider's keys.

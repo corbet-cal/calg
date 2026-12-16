@@ -39,6 +39,8 @@ button.small { font-size: .8rem; padding: .1rem .5rem; }
 .fail { color: var(--bad); font-weight: 600; }
 .okmark { color: var(--good); }
 .star { color: var(--warn); font-weight: 700; }
+.banner a { margin-left: .6rem; font-weight: 600; }
+.banner.signin { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, var(--card)); }
 .banner { background: color-mix(in srgb, var(--bad) 12%, var(--card)); border: 1px solid var(--bad); border-radius: 6px; padding: .5rem .8rem; margin: .8rem 1.2rem; }
 table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
 th, td { text-align: left; padding: .5rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }

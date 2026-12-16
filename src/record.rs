@@ -277,7 +277,19 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_sessions",
         include_str!("../migrations/0002_sessions.sql"),
     ),
+    ("0003_grants", include_str!("../migrations/0003_grants.sql")),
 ];
+
+/// A person's sign-in with the identity provider as the record keeps it.
+#[derive(Clone, Debug)]
+pub struct GrantRow {
+    /// The refresh token, sealed.
+    pub sealed: Vec<u8>,
+    pub account: Option<String>,
+    /// False once the provider refused the refresh: the person signs in again.
+    pub ok: bool,
+    pub reason: Option<String>,
+}
 
 /// A signed-in person's session (the cookie's hash is the key).
 #[derive(Clone, Debug)]
@@ -877,6 +889,77 @@ impl Record {
                 name: r.get(1),
             }
         }))
+    }
+
+    // ---- the person's own sign-in with the identity provider ---------------------------------------
+
+    /// Keeps the sealed refresh token of a fresh sign-in (it replaces any earlier one and clears a `signin` state).
+    pub async fn grant_put(
+        &self,
+        person: &PersonId,
+        sealed: &[u8],
+        account: Option<&str>,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "INSERT INTO oidc_grant (person, refresh, account, state, reason, updated_at) \
+             VALUES ($1, $2, $3, 'ok', NULL, now()) \
+             ON CONFLICT (person) DO UPDATE SET refresh = EXCLUDED.refresh, account = COALESCE(EXCLUDED.account, oidc_grant.account), \
+               state = 'ok', reason = NULL, updated_at = now()",
+            &[&pid(*person), &sealed, &account],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn grant_get(&self, person: &PersonId) -> Res<Option<GrantRow>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT refresh, account, state, reason FROM oidc_grant WHERE person = $1",
+                &[&pid(*person)],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row.map(|r| {
+            let state: String = r.get(2);
+            GrantRow {
+                sealed: r.get(0),
+                account: r.get(1),
+                ok: state == "ok",
+                reason: r.get(3),
+            }
+        }))
+    }
+
+    /// Replaces the sealed refresh token the provider just rotated, only while the stored one is still `old` (a
+    /// sign-in that happened in between wins). Returns whether it was replaced.
+    pub async fn grant_rotate(&self, person: &PersonId, old: &[u8], new: &[u8]) -> Res<bool> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE oidc_grant SET refresh = $3, updated_at = now() \
+                 WHERE person = $1 AND refresh = $2 AND state = 'ok'",
+                &[&pid(*person), &old, &new],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// The provider refused the refresh: the person must sign in again. Only a row that still holds `sealed` is
+    /// marked (a new sign-in in between is not undone).
+    pub async fn grant_signin(&self, person: &PersonId, sealed: &[u8], reason: &str) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE oidc_grant SET state = 'signin', reason = $3, updated_at = now() \
+             WHERE person = $1 AND refresh = $2",
+            &[&pid(*person), &sealed, &reason],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn session_close(&self, token_hash: &str) -> Res<()> {

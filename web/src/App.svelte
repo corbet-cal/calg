@@ -34,6 +34,13 @@
   {#if app.me}<span class="who">{app.me.person} <button class="link" onclick={logout}>sign out</button></span>{/if}
 </header>
 
+{#if app.me?.signin}
+  <div class="banner signin" role="alert" data-testid="signin">
+    <strong>Sign in again.</strong> {app.me.signin}. Nothing is deleted and nothing syncs until you do.
+    <a href="/auth/login">Sign in again</a>
+  </div>
+{/if}
+
 {#if app.error}
   <div class="banner" role="alert">{app.error} <button class="link" onclick={() => (app.error = "")}>dismiss</button></div>
 {/if}

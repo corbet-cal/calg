@@ -26,6 +26,7 @@ pub mod decl;
 pub mod declare;
 pub mod engine;
 pub mod gateway;
+pub mod grants;
 pub mod http;
 pub mod jwt;
 pub mod mailsafe;

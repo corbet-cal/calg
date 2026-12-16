@@ -1,7 +1,9 @@
 //! The HTTP side of the engine: one client per server, with a guard around every request (D9, M4, D8).
 //!
 //! The guard
-//! * adds the login (HTTP Basic; the secret is held in memory only and never logged);
+//! * adds the login: HTTP Basic (the secret is held in memory only and never logged), or a bearer token that the
+//!   person's sign-in provides, asked for before EVERY request (so a token that runs out in the middle of a run
+//!   is renewed, and a sign-in that is gone ends the run with its own marker, [`SIGNIN_TEXT`]);
 //! * refuses every WRITE (PUT, DELETE, MKCOL, ...) once the stop flag is set: a request in flight completes,
 //!   the next one does not start (D9: Stop is checked before every item);
 //! * puts `Schedule-Reply: F` on every DELETE, so a removal that travels never sends a cancellation or a
@@ -30,7 +32,7 @@ use hyper_util::{
 use tower_service::Service;
 
 use crate::b64;
-use crate::engine::Access;
+use crate::engine::{Access, Bearer, BearerError};
 
 type Https = hyper_rustls::HttpsConnector<HttpConnector>;
 
@@ -54,17 +56,30 @@ impl Tap {
     }
 }
 
-#[derive(Debug)]
 pub enum GuardError {
     /// calg's own refusal: the connection was stopped.
     Stopped,
+    /// calg's own refusal: the person's sign-in is gone and no request can be made for them.
+    SignIn(String),
     Http(Box<dyn Error + Send + Sync>),
+}
+
+/// The marker text is in the debug form too: the engine's library shows an error only through it.
+impl fmt::Debug for GuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GuardError::Stopped => f.write_str("Stopped"),
+            GuardError::SignIn(_) => write!(f, "SignIn({:?})", self.to_string()),
+            GuardError::Http(e) => write!(f, "Http({e:?})"),
+        }
+    }
 }
 
 impl fmt::Display for GuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GuardError::Stopped => f.write_str("calg: stopped before this write"),
+            GuardError::SignIn(why) => write!(f, "{SIGNIN_TEXT}: {why}"),
             GuardError::Http(e) => write!(f, "{e}"),
         }
     }
@@ -75,9 +90,21 @@ impl Error for GuardError {}
 /// The marker text of a refusal by the stop flag (the engine tells these from real failures).
 pub const STOPPED_TEXT: &str = "calg: stopped before this write";
 
+/// The marker text of a refusal because the sign-in is gone (the engine makes it the fault `SignIn`).
+pub const SIGNIN_TEXT: &str = "calg: sign in again";
+
+/// How the guard logs in.
+#[derive(Clone)]
+enum Login {
+    /// A header that never changes (HTTP Basic).
+    Fixed(HeaderValue),
+    /// A token asked for before each request.
+    Bearer(Arc<dyn Bearer>),
+}
+
 pub struct Guard<S> {
     inner: S,
-    auth: HeaderValue,
+    auth: Login,
     stop: Arc<AtomicBool>,
     tap: Arc<Tap>,
 }
@@ -102,7 +129,7 @@ fn is_write(m: &Method) -> bool {
 
 impl<S, B> Service<Request<String>> for Guard<S>
 where
-    S: Service<Request<String>, Response = Response<B>> + Send + 'static,
+    S: Service<Request<String>, Response = Response<B>> + Clone + Send + 'static,
     S::Error: Error + Send + Sync + 'static,
     S::Future: Send + 'static,
     B: Send + 'static,
@@ -122,35 +149,80 @@ where
             return Box::pin(std::future::ready(Err(GuardError::Stopped)));
         }
         self.tap.requests.fetch_add(1, Ordering::Relaxed);
-        let h = req.headers_mut();
-        h.insert(header::AUTHORIZATION, self.auth.clone());
         if req.method() == Method::DELETE {
             req.headers_mut().insert(
                 HeaderName::from_static("schedule-reply"),
                 HeaderValue::from_static("F"),
             );
         }
-        let fut = self.inner.call(req);
         let tap = self.tap.clone();
-        Box::pin(async move {
-            let resp = fut.await.map_err(|e| GuardError::Http(Box::new(e)))?;
-            let status = resp.status().as_u16();
-            if status == 429 || (500..600).contains(&status) {
-                tap.busy.store(true, Ordering::Relaxed);
-                if let Some(secs) = resp
-                    .headers()
-                    .get(header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    let mut slot = tap.retry_after.lock().expect("lock");
-                    let d = Duration::from_secs(secs);
-                    *slot = Some(slot.map_or(d, |old| old.max(d)));
-                }
+        match &self.auth {
+            Login::Fixed(h) => {
+                req.headers_mut().insert(header::AUTHORIZATION, h.clone());
+                let fut = self.inner.call(req);
+                Box::pin(async move {
+                    settle(
+                        fut.await.map_err(|e| GuardError::Http(Box::new(e)))?,
+                        &tap,
+                        None,
+                    )
+                })
             }
-            Ok(resp)
-        })
+            Login::Bearer(source) => {
+                let source = source.clone();
+                // the client is a handle onto shared connections and is always ready: a clone does the call
+                let mut inner = self.inner.clone();
+                Box::pin(async move {
+                    let token = source.token().await.map_err(|e| match e {
+                        BearerError::SignIn(why) => GuardError::SignIn(why),
+                        BearerError::Unavailable(why) => GuardError::Http(
+                            format!("the sign-in token could not be renewed: {why}").into(),
+                        ),
+                    })?;
+                    let mut v = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+                        .map_err(|_| {
+                            GuardError::SignIn("the token is not a header value".into())
+                        })?;
+                    v.set_sensitive(true);
+                    req.headers_mut().insert(header::AUTHORIZATION, v);
+                    let resp = inner
+                        .call(req)
+                        .await
+                        .map_err(|e| GuardError::Http(Box::new(e)))?;
+                    settle(resp, &tap, Some(&*source))
+                })
+            }
+        }
     }
+}
+
+/// What every answer notes: a 401 to a bearer token is forgotten (the next request asks again); a 429 or a 5xx
+/// makes the connection back off for the server's Retry-After (D8).
+fn settle<B>(
+    resp: Response<B>,
+    tap: &Tap,
+    bearer: Option<&dyn Bearer>,
+) -> Result<Response<B>, GuardError> {
+    let status = resp.status().as_u16();
+    if status == 401
+        && let Some(b) = bearer
+    {
+        b.rejected();
+    }
+    if status == 429 || (500..600).contains(&status) {
+        tap.busy.store(true, Ordering::Relaxed);
+        if let Some(secs) = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            let mut slot = tap.retry_after.lock().expect("lock");
+            let d = Duration::from_secs(secs);
+            *slot = Some(slot.map_or(d, |old| old.max(d)));
+        }
+    }
+    Ok(resp)
 }
 
 /// One HTTP client for both http and https (the system's own roots are not needed: the web PKI roots are built in).
@@ -182,7 +254,10 @@ pub fn guarded(
 ) -> Guard<Client<Https, String>> {
     Guard {
         inner: client(),
-        auth: basic(access),
+        auth: match &access.bearer {
+            Some(b) => Login::Bearer(b.clone()),
+            None => Login::Fixed(basic(access)),
+        },
         stop,
         tap,
     }

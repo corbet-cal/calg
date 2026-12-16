@@ -1,8 +1,10 @@
 //! `calg serve`: the record, the declaration, the engine, the timer and the page's API in one process.
 //!
-//! Every place that touches a credential is here or in `dav.rs`: the files under `--credentials` are read when a
-//! run needs them (never at start, never logged), the secret is held in a [`Secret`] that prints as `***`, and the
-//! only place it leaves is the Basic authorization header of the guarded HTTP client.
+//! Every place that touches a credential is here, in `grants.rs` or in `dav.rs`: the files under `--credentials` are
+//! read when a run needs them (never at start, never logged), a secret is held in a [`Secret`] that prints as `***`,
+//! and the only place it leaves is the authorization header of the guarded HTTP client. The calendars of the person on
+//! OUR server are reached with the person's own sign-in with the identity provider (`grants.rs`): there is no password
+//! of theirs on our server. The outside account keeps its app password (a secret file).
 
 use std::{
     net::SocketAddr,
@@ -12,14 +14,16 @@ use std::{
 };
 
 use call::convention::external::External;
+use call::id::PersonId;
 
 use crate::auth::{Auth, Oidc};
 use crate::decl::{self, Declaration, ExternalDecl};
 use crate::declare::{self, Places};
 use crate::engine::{Access, Endpoints, Secret, Start};
+use crate::grants::{Grants, PersonBearer};
 use crate::http::{self, App};
 use crate::record::{ConnRow, Record};
-use crate::service::{Service, Settings, Wiring};
+use crate::service::{EndpointError, Service, Settings, Wiring};
 use crate::vengine::{self, VEngine};
 
 #[derive(Clone, Debug)]
@@ -34,10 +38,11 @@ pub struct Config {
     pub declaration: PathBuf,
     /// One status file per calendar pair lives here (M5).
     pub status_dir: PathBuf,
-    /// Secret files: `ours/<person>` (the password of the person's account on our server) and `<reference>` for
-    /// every external account.
+    /// Secret files: `grant-key` (the key that seals the people's refresh tokens in the record) and `<reference>`
+    /// for every external account (the app password of the outside account).
     pub credentials: PathBuf,
-    /// The address of the person's collection home on our server; `{account}` is the account name.
+    /// The address of the person's collection home on our server; `{account}` is the account name (the
+    /// declaration's `server.account`, else the person's name).
     pub ours_url: String,
     /// Where the page is served (the origin of every write, the redirect of the sign-in).
     pub public_url: String,
@@ -89,14 +94,16 @@ pub struct FileWiring {
     pub decl: Arc<RwLock<Declaration>>,
     ours_url: String,
     credentials: PathBuf,
+    grants: Arc<Grants>,
 }
 
 impl FileWiring {
-    pub fn new(decl: Arc<RwLock<Declaration>>, cfg: &Config) -> FileWiring {
+    pub fn new(decl: Arc<RwLock<Declaration>>, cfg: &Config, grants: Arc<Grants>) -> FileWiring {
         FileWiring {
             decl,
             ours_url: cfg.ours_url.clone(),
             credentials: cfg.credentials.clone(),
+            grants,
         }
     }
 
@@ -132,7 +139,11 @@ impl Places for FileWiring {
 }
 
 impl Wiring for FileWiring {
-    fn endpoints(&self, person: &str, conn: &ConnRow) -> Result<Endpoints, String> {
+    async fn signin(&self, person: &PersonId) -> Option<String> {
+        self.grants.needs_signin(person).await
+    }
+
+    async fn endpoints(&self, person: &str, conn: &ConnRow) -> Result<Endpoints, EndpointError> {
         let ext = self.declared(person, conn);
         let theirs_url = conn
             .url
@@ -144,22 +155,28 @@ impl Wiring for FileWiring {
             .as_ref()
             .ok_or("the outside account has no credential reference")?;
         let theirs_secret = read_secret(&self.credentials, &reference.value)?;
-        let ours_secret = read_secret(
-            &self.credentials.join("ours"),
-            &safe(person).ok_or("the person's name")?,
-        )?;
+        // the person must have a sign-in that works before any request is planned for them
+        if let Some(why) = self.grants.needs_signin(&conn.person).await {
+            return Err(EndpointError::SignIn(why));
+        }
+        // our side: the person's own sign-in, asked for before every request (it is renewed in the middle of a run)
         Ok(Endpoints {
             ours: Access {
                 url: self.base(person),
                 start: Start::Home,
                 user: self.account(person),
-                secret: ours_secret,
+                secret: Secret::new(""),
+                bearer: Some(Arc::new(PersonBearer {
+                    grants: self.grants.clone(),
+                    person: conn.person,
+                })),
             },
             theirs: Access {
                 url: theirs_url,
                 start: Start::Context,
                 user: conn.login.clone(),
                 secret: theirs_secret,
+                bearer: None,
             },
         })
     }
@@ -229,10 +246,31 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
     std::fs::create_dir_all(&cfg.status_dir).map_err(|e| format!("the status directory: {e}"))?;
     let decl = Declaration::load(&cfg.declaration)?;
     let shared = Arc::new(RwLock::new(decl.clone()));
+    let oidc = match (&cfg.oidc_issuer, &cfg.oidc_client) {
+        (Some(i), Some(c)) => Some(Oidc {
+            issuer: i.clone(),
+            client_id: c.clone(),
+            public_url: cfg.public_url.clone(),
+        }),
+        _ => None,
+    };
+    if oidc.is_none() {
+        eprintln!("sign-in is not configured (--oidc-issuer, --oidc-client): nobody can sign in");
+    }
+    let auth = Arc::new(Auth::new(oidc, rec.clone()));
+    let grants = Arc::new(Grants::new(
+        rec.clone(),
+        auth.clone(),
+        cfg.credentials.join("grant-key"),
+    ));
+    match grants.key_problem() {
+        Some(why) => eprintln!("grant-key: {why}; nobody's sign-in can be kept until it is there"),
+        None => eprintln!("grant-key: read; sign-ins are kept sealed in the record"),
+    }
     let svc = Service::new(
         rec,
         VEngine::new(&cfg.status_dir),
-        FileWiring::new(shared.clone(), &cfg),
+        FileWiring::new(shared.clone(), &cfg, grants.clone()),
         Settings {
             interval: cfg.interval,
             ..Settings::default()
@@ -260,21 +298,11 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         });
     }
 
-    let oidc = match (&cfg.oidc_issuer, &cfg.oidc_client) {
-        (Some(i), Some(c)) => Some(Oidc {
-            issuer: i.clone(),
-            client_id: c.clone(),
-            public_url: cfg.public_url.clone(),
-        }),
-        _ => None,
-    };
-    if oidc.is_none() {
-        eprintln!("sign-in is not configured (--oidc-issuer, --oidc-client): nobody can sign in");
-    }
     let origin = cfg.public_url.trim_end_matches('/').to_owned();
     let app = http::router(App {
         svc: svc.clone(),
-        auth: Arc::new(Auth::new(oidc, svc.record().clone())),
+        auth,
+        grants: Some(grants),
         origin,
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen)

@@ -35,6 +35,8 @@ export interface Pair {
 }
 export interface Me {
   person: string;
+  /** Why the person has to sign in again before anything syncs (null: nothing to do). */
+  signin: string | null;
   connections: Connection[];
   calendars: Calendar[];
   pairs: Pair[];

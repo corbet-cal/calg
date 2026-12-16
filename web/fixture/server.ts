@@ -1,7 +1,8 @@
 // Fixture server for developing and testing the page: serves the routes of ../../openapi.yaml with
 // canned data for the owner's 15 calendars, and the built page from ../dist.
 //   bun fixture/server.ts            (port FIXTURE_PORT, default 8787)
-// Test helpers (not part of the API): POST /__reset, POST /__emit {title?|update:true}, POST /__stale.
+// Test helpers (not part of the API): POST /__reset, POST /__emit {title?|update:true}, POST /__stale, POST /__signin
+// (the person has to sign in again until /auth/login is visited).
 import type { Activity, Calendar, Connection, Counts, Pair, Preview, PairPreview } from "../src/api";
 
 const port = Number(process.env.FIXTURE_PORT ?? 8787);
@@ -21,7 +22,10 @@ let failId = "";
 let cals: Calendar[], conns: Connection[], pairs: Pair[], rows: Activity[], previews: Map<string, Preview>, staleOnce: boolean;
 const clients = new Set<ReadableStreamDefaultController<string>>();
 
+let signinReason: string | null = null;
+
 function seed() {
+  signinReason = null;
   seq = 0;
   staleOnce = false;
   previews = new Map();
@@ -106,9 +110,9 @@ async function route(req: Request, url: URL): Promise<Response> {
   const m = req.method, p = url.pathname;
   let hit: RegExpMatchArray | null;
 
-  if (p === "/auth/login") return new Response(null, { status: 302, headers: { Location: "/", "Set-Cookie": "calg_session=fixture; Path=/; HttpOnly" } });
+  if (p === "/auth/login") return ((signinReason = null), new Response(null, { status: 302, headers: { Location: "/", "Set-Cookie": "calg_session=fixture; Path=/; HttpOnly" } }));
   if (p === "/auth/logout") return new Response(null, { status: 204 });
-  if (p === "/api/me") return Response.json({ person: "alice", connections: conns, calendars: cals, pairs, hold_rule: { max_removals: 10, max_percent: 10 } });
+  if (p === "/api/me") return Response.json({ person: "alice", signin: signinReason, connections: conns, calendars: cals, pairs, hold_rule: { max_removals: 10, max_percent: 10 } });
   if (p === "/api/activity") {
     const after = url.searchParams.get("after") ?? "", limit = Number(url.searchParams.get("limit") ?? 100);
     return Response.json(rows.filter((r) => r.id > after).slice(-limit));
@@ -179,6 +183,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
   // test helpers
   if (m === "POST" && p === "/__reset") return seed(), new Response(null, { status: 204 });
+  if (m === "POST" && p === "/__signin") return ((signinReason = "The identity provider no longer accepts your sign-in"), new Response(null, { status: 204 }));
   if (m === "POST" && p === "/__stale") return (staleOnce = true), new Response(null, { status: 204 });
   if (m === "POST" && p === "/__emit") {
     const b = await req.json().catch(() => ({}));

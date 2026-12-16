@@ -124,7 +124,8 @@ impl ExternalDecl {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct ServerDecl {
-    /// The account on our server (the login of the calendar credential).
+    /// The account name in the address of the person's calendar home on our server (`{account}` of `--ours-url`);
+    /// absent: the person's name. It is no login: the person's own sign-in with the identity provider reaches it.
     #[serde(default)]
     pub account: Option<String>,
 }

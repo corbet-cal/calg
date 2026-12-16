@@ -338,9 +338,14 @@ components:
               $ref: "#/components/schemas/Preview"
     Me:
       type: object
-      required: [person, connections, calendars, pairs, hold_rule]
+      required: [person, signin, connections, calendars, pairs, hold_rule]
       properties:
         person: { type: string, description: The user name of the signed-in person. }
+        signin:
+          type: [string, "null"]
+          description: >-
+            Why the person has to sign in again (their own sign-in with the identity provider, which is what reaches
+            our server, is gone or was never kept), or null. Nothing syncs until they do (`/auth/login`); nothing is deleted meanwhile.
         connections:
           type: array
           items: { $ref: "#/components/schemas/Connection" }

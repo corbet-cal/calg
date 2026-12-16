@@ -37,6 +37,8 @@ pub const COOKIE: &str = "calg_session";
 pub struct App<E, W> {
     pub svc: Service<E, W>,
     pub auth: Arc<Auth>,
+    /// Keeps the person's own sign-in for the timer's requests to our server (none: nothing is kept).
+    pub grants: Option<Arc<crate::grants::Grants>>,
     /// The page's origin (`https://sync.example.org`), compared with every write's `Origin`.
     pub origin: String,
 }
@@ -236,10 +238,11 @@ async fn callback<E: Engine, W: Wiring>(
     Query(q): Query<CallbackQuery>,
 ) -> Result<Response, Problem> {
     let a = app.clone();
-    let name = tokio::task::spawn_blocking(move || a.auth.finish(&q.code, &q.state))
+    let signed = tokio::task::spawn_blocking(move || a.auth.finish(&q.code, &q.state))
         .await
         .map_err(|e| problem("unavailable", Code::Unavailable, &e.to_string()))?
         .map_err(|e| problem("forbidden", Code::NotAllowed, &e))?;
+    let name = signed.name.clone();
     // only a person the record knows signs in
     let person = app
         .svc
@@ -253,6 +256,17 @@ async fn callback<E: Engine, W: Wiring>(
                 "this person is not known here",
             )
         })?;
+    // the person's own sign-in is what the timer reaches our server with: keep it (sealed) before the page opens
+    if let Some(grants) = &app.grants
+        && let Err(e) = grants
+            .keep(&person, signed.account.as_deref(), &signed.tokens)
+            .await
+    {
+        eprintln!("sign-in of {name}: {e}");
+    } else if app.grants.is_some() {
+        // what waited for this sign-in runs now
+        app.svc.after_sign_in(&person).await;
+    }
     let token = app
         .auth
         .open_session(person, &name)

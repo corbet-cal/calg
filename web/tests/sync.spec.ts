@@ -119,3 +119,20 @@ test("traffic: a row arrives by itself and a failing row updates in place", asyn
   await expect(fail).not.toContainText("FAIL");
   await expect(page.locator("table.traffic tbody tr")).toHaveCount(before + 1); // updated, not added
 });
+
+test("a gone sign-in is shown, nothing is hidden, and signing in again clears it", async ({ page, request }, info) => {
+  await expect(page.getByTestId("signin")).toHaveCount(0);
+  await request.post("/__signin");
+  await page.reload();
+  const note = page.getByTestId("signin");
+  await expect(note).toBeVisible();
+  await expect(note).toContainText("no longer accepts your sign-in");
+  await expect(note).toContainText("Nothing is deleted");
+  // the connections and their pairs are still there
+  await expect(page.getByRole("tab", { name: "Connections" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "STOP ALL" })).toBeVisible();
+  await shot(page, info.project.name, "signin");
+  await note.getByRole("link", { name: "Sign in again" }).click();
+  await expect(page.getByRole("heading", { name: "Calendar sync" })).toBeVisible();
+  await expect(page.getByTestId("signin")).toHaveCount(0);
+});

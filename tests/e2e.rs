@@ -1,5 +1,6 @@
 //! End-to-end against the local world (Stalwart 1.2.4 as our side, Radicale as theirs, a mail sink): started by
 //! `tests/e2e/run.sh`, which sets the environment. `cargo test` alone skips them (they are `#[ignore]`d).
+mod idp;
 mod pg;
 #[path = "e2e/world.rs"]
 mod world;
@@ -269,7 +270,9 @@ async fn the_mail_rule_no_mail_leaves_by_sync_in_any_of_the_seven_cases() {
 
 use std::time::Duration;
 
+use calg::auth::{Auth, Oidc, Tokens};
 use calg::engine::Endpoints;
+use calg::grants::{Grants, PersonBearer};
 use calg::record::{ConnRow, Record};
 use calg::service::{Service, Settings, Wiring};
 use call::convention::agent::Context;
@@ -277,11 +280,33 @@ use call::convention::envelope::{Actor, Cause};
 use call::convention::external::External;
 use call::slots::g::{Candidate, ConnectionState, PairState, Provider};
 
-struct E2eWiring;
+/// The wiring of the real service: our side with the person's own sign-in (the kept refresh token, renewed by
+/// `grants`), the outside side with its app password, as `calg serve` makes them.
+struct E2eWiring {
+    grants: Arc<Grants>,
+}
 
 impl Wiring for E2eWiring {
-    fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, String> {
-        Ok(world::endpoints())
+    async fn endpoints(
+        &self,
+        _: &str,
+        conn: &ConnRow,
+    ) -> Result<Endpoints, calg::service::EndpointError> {
+        if let Some(why) = self.grants.needs_signin(&conn.person).await {
+            return Err(calg::service::EndpointError::SignIn(why));
+        }
+        let mut ours = Server::ours().access();
+        ours.bearer = Some(Arc::new(PersonBearer {
+            grants: self.grants.clone(),
+            person: conn.person,
+        }));
+        Ok(Endpoints {
+            ours,
+            theirs: Server::theirs().access(),
+        })
+    }
+    async fn signin(&self, person: &call::id::PersonId) -> Option<String> {
+        self.grants.needs_signin(person).await
     }
     fn home(&self, _: &str) -> String {
         Server::ours().home()
@@ -302,19 +327,53 @@ struct Svc {
     svc: Service<VEngine, E2eWiring>,
     rec: Record,
     person: call::id::PersonId,
+    grants: Arc<Grants>,
     status: tempfile::TempDir,
+    _keys: tempfile::TempDir,
     _pg: pg::Pg,
+    _gate: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
 }
 
+/// The provider is one for the whole world: a test that turns its knobs (token lifetime, revoking every grant,
+/// counting its refreshes) takes the write side, every other test that signs in takes the read side.
+static GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+const GRANT_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
 async fn svc(db: &str) -> Svc {
+    let gate = GATE.read().await;
+    let mut s = svc_with(db, Duration::from_secs(120)).await;
+    s._gate = Some(gate);
+    s
+}
+
+/// The service with alice signed in at the identity provider (her refresh token kept, sealed, in the record).
+/// An access token is renewed when less than `margin` is left of it.
+async fn svc_with(db: &str, margin: Duration) -> Svc {
+    let w = world::oidc();
     let pg = pg::Pg::start();
     let rec = pg.record(db).await;
     let person = rec.person("alice").await.expect("person");
     let status = tempfile::tempdir().expect("status dir");
+    let keys = tempfile::tempdir().expect("credentials");
+    std::fs::write(keys.path().join("grant-key"), format!("{GRANT_KEY}\n")).expect("key");
+    let auth = Arc::new(Auth::new(
+        Some(Oidc {
+            issuer: w.idp.base.clone(),
+            client_id: world::CLIENT.into(),
+            public_url: "http://127.0.0.1:1".into(),
+        }),
+        rec.clone(),
+    ));
+    let grants =
+        Arc::new(Grants::new(rec.clone(), auth, keys.path().join("grant-key")).margin(margin));
+    sign_in(&grants, &person).await;
     let svc = Service::new(
         rec.clone(),
         VEngine::new(status.path()),
-        E2eWiring,
+        E2eWiring {
+            grants: grants.clone(),
+        },
         Settings {
             timers: false,
             ..Settings::default()
@@ -324,9 +383,29 @@ async fn svc(db: &str) -> Svc {
         svc,
         rec,
         person,
+        grants,
         status,
+        _keys: keys,
         _pg: pg,
+        _gate: None,
     }
+}
+
+/// What a finished sign-in at the identity provider leaves: tokens, and the refresh token kept.
+async fn sign_in(grants: &Grants, person: &call::id::PersonId) {
+    let (access, refresh) = world::oidc().idp.issue(world::CLIENT, world::SCOPE);
+    grants
+        .keep(
+            person,
+            Some("alice@test.local"),
+            &Tokens {
+                access: Some(access),
+                refresh,
+                expires_in: world::oidc().idp.access_ttl_now(),
+            },
+        )
+        .await
+        .expect("keep the sign-in");
 }
 
 impl Svc {
@@ -823,12 +902,36 @@ async fn calg_serve_applies_the_declaration_and_proposes_without_syncing() {
     let rec = pg.record("e2e_serve").await;
     let dir = tempfile::tempdir().expect("dir");
     let creds = dir.path().join("creds");
-    std::fs::create_dir_all(creds.join("ours")).expect("creds");
-    std::fs::write(
-        creds.join("ours/alice"),
-        format!("{}\n", world::env("CALG_E2E_OURS_PASS")),
-    )
-    .expect("secret");
+    std::fs::create_dir_all(&creds).expect("creds");
+    // alice has signed in: her refresh token is kept, sealed, in the record (what the callback does); `calg serve`
+    // is a process of its own and reaches our server only through it
+    let _gate = GATE.write().await; // its refreshes are counted
+    let w = world::oidc();
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    std::fs::write(creds.join("grant-key"), format!("{key}\n")).expect("key");
+    let alice_id = rec.person("alice").await.expect("person");
+    let auth = Arc::new(Auth::new(
+        Some(Oidc {
+            issuer: w.idp.base.clone(),
+            client_id: world::CLIENT.into(),
+            public_url: "http://127.0.0.1:1".into(),
+        }),
+        rec.clone(),
+    ));
+    let (access, refresh) = w.idp.issue(world::CLIENT, world::SCOPE);
+    Grants::new(rec.clone(), auth, creds.join("grant-key"))
+        .keep(
+            &alice_id,
+            Some("alice@test.local"),
+            &Tokens {
+                access: Some(access),
+                refresh,
+                expires_in: 3600,
+            },
+        )
+        .await
+        .expect("keep the sign-in");
+    let (refreshes_before, refusals_before) = w.idp.refresh_counts();
     std::fs::write(
         creds.join("alice-ext"),
         format!("{}\n", world::env("CALG_E2E_THEIRS_PASS")),
@@ -858,6 +961,7 @@ async fn calg_serve_applies_the_declaration_and_proposes_without_syncing() {
         .arg(&creds)
         .args(["--ours-url", "http://127.0.0.1:8080/dav/cal/{account}/"])
         .args(["--public-url", &format!("http://127.0.0.1:{port}")])
+        .args(["--oidc-issuer", &w.idp.base, "--oidc-client", world::CLIENT])
         .stderr(Stdio::piped())
         .spawn()
         .expect("calg serve");
@@ -907,6 +1011,14 @@ async fn calg_serve_applies_the_declaration_and_proposes_without_syncing() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!((status, body), (401, 200), "{log:?}");
+    // the process turned alice's refresh token into an access token and our server took it
+    assert_eq!(
+        w.idp.refresh_counts(),
+        (refreshes_before + 1, refusals_before),
+        "one refresh, none refused: {log:?}"
+    );
+    let kept = rec.grant_get(&alice_id).await.expect("grant").expect("row");
+    assert!(kept.ok, "the sign-in is still good");
 
     let alice = rec
         .person_by_name("alice")
@@ -1011,4 +1123,244 @@ async fn discovery_skips_collections_that_cannot_hold_events() {
             "{side}: the reminders list is left out: {list:?}"
         );
     }
+}
+
+// ---- our server takes the person's own sign-in (bearer tokens of the identity provider) ----------------
+
+/// One request to our server with the given Authorization header; the status.
+fn raw_status(method: &str, path: &str, authorization: Option<&str>, body: &str) -> u16 {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
+        .build()
+        .into();
+    let mut req = ureq::http::Request::builder()
+        .method(method)
+        .uri(format!("http://127.0.0.1:8080{path}"))
+        .header("Depth", "0")
+        .header("Content-Type", "text/calendar");
+    if let Some(a) = authorization {
+        req = req.header("Authorization", a);
+    }
+    agent
+        .run(req.body(body.to_owned()).expect("request"))
+        .expect("answer")
+        .status()
+        .as_u16()
+}
+
+fn home() -> String {
+    Server::ours().home()
+}
+
+/// The proof the sign-in rests on: Stalwart 1.2.4 with an Oidc directory takes `Authorization: Bearer <jwt>` on
+/// CalDAV, for the account that the claim `mailbox` names (the claim is in `/userinfo`, not in the access token,
+/// as with Pocket ID), and only when the token's audience is one it accepts.
+#[tokio::test]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn our_server_takes_a_bearer_token_of_the_audience_calg_and_nothing_else() {
+    let _gate = GATE.read().await;
+    let w = world::oidc();
+    let ours = Server::ours();
+    let cal = world::unique("bearer");
+    ours.mkcal(&cal);
+    let path = format!("{}{cal}/", home());
+    let item = format!("{path}b1.ics");
+    let ics = ics("b1", "by bearer", 0, &[]);
+
+    let (good, _) = w.idp.issue(world::CLIENT, world::SCOPE);
+    let bearer = |t: &str| format!("Bearer {t}");
+    let (other, _) = w.idp.issue("not-calg", world::SCOPE);
+    let (no_identity, _) = w.idp.issue(world::CLIENT, "offline_access");
+
+    let propfind = |a: Option<&str>| raw_status("PROPFIND", &path, a, "");
+    assert_eq!(propfind(Some(&bearer(&good))), 207, "aud calg: PROPFIND");
+    assert_eq!(
+        raw_status("PUT", &item, Some(&bearer(&good)), &ics),
+        201,
+        "aud calg: PUT"
+    );
+    assert_eq!(ours.events(&cal).len(), 1, "the event is in the calendar");
+    // refused
+    assert_eq!(propfind(None), 401, "no credential");
+    assert_eq!(propfind(Some(&bearer(&other))), 401, "aud not-calg");
+    assert_eq!(
+        raw_status("PUT", &format!("{path}b2.ics"), Some(&bearer(&other)), &ics),
+        401,
+        "aud not-calg: PUT"
+    );
+    assert_eq!(ours.events(&cal).len(), 1, "the refused PUT wrote nothing");
+    let mut bent = good.to_string();
+    bent.push('x');
+    assert_eq!(propfind(Some(&bearer(&bent))), 401, "a damaged token");
+    // a token without an identity scope has no way to the claim `mailbox`
+    assert_eq!(
+        propfind(Some(&bearer(&no_identity))),
+        401,
+        "no openid/profile scope: the account cannot be named"
+    );
+    // a token that has run out
+    w.idp.access_ttl(1);
+    let (short, _) = w.idp.issue(world::CLIENT, world::SCOPE);
+    w.idp.access_ttl(3600);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(propfind(Some(&bearer(&short))), 401, "an expired token");
+}
+
+/// Gives the provider's access-token lifetime back when a test ends, however it ends.
+struct Ttl(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>);
+impl Drop for Ttl {
+    fn drop(&mut self) {
+        let idp = &world::oidc().idp;
+        idp.access_ttl(3600);
+        idp.refresh_fails_with(None);
+    }
+}
+
+/// The access token of the person is renewed BEFORE it runs out, in the middle of the work, and the refresh token
+/// the provider rotates with every renewal is the one the record keeps: the whole sync runs on the person's own
+/// sign-in, against our server (Stalwart 1.2.4, Oidc directory), for longer than one token holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn the_access_token_is_renewed_before_it_runs_out_and_every_rotation_is_kept() {
+    let w = world::oidc();
+    let _ttl = Ttl(GATE.write().await);
+    w.idp.access_ttl(6);
+    let s = svc_with("e2e_renew", Duration::from_secs(2)).await;
+    let cal = world::unique("renew");
+    let cell = s.cell(&cal, false).await;
+    Server::theirs().put(&cal, "r0", &ics("r0", "Zero", 0, &[]));
+    let conn = s.propose("n1", vec![cell]).await;
+    s.go_live("n2", &conn.id).await;
+    let (before, refused_before) = w.idp.refresh_counts();
+    for i in 1..=4 {
+        let uid = format!("r{i}");
+        Server::theirs().put(&cal, &uid, &ics(&uid, &format!("Item {i}"), 0, &[]));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let run = s
+            .svc
+            .run_now(&cx(&format!("n3{i}")), &conn.id)
+            .await
+            .expect("run");
+        assert_eq!(run.error, None, "run {i}");
+        assert!(
+            Server::ours().events(&cal).contains_key(&uid),
+            "run {i}: the new event reached our server"
+        );
+    }
+    same(&cal);
+    let (renewed, refused) = w.idp.refresh_counts();
+    assert!(
+        renewed - before >= 3,
+        "a token of six seconds is renewed in sixteen: {} renewals",
+        renewed - before
+    );
+    assert_eq!(
+        refused - refused_before,
+        0,
+        "the provider never refused a refresh token"
+    );
+    // the record keeps what the provider rotated to last, sealed
+    let row = s
+        .rec
+        .grant_get(&s.person)
+        .await
+        .expect("grant")
+        .expect("row");
+    assert!(row.ok);
+    let key = calg::grants::Sealer::from_text(GRANT_KEY).expect("key");
+    let kept = key.open(&s.person.to_string(), &row.sealed).expect("open");
+    assert_eq!(
+        Some(String::from_utf8(kept).expect("text")),
+        w.idp.current_refresh_token(),
+        "the record holds the refresh token the provider issued last"
+    );
+}
+
+/// The sign-in is gone (the provider refuses the refresh token): the run says so and stops asking, the person
+/// is told on the page, NOTHING is deleted on either side, and a new sign-in lets the work go on. A provider
+/// that is only down is not a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn a_refused_sign_in_asks_the_person_to_sign_in_again_and_deletes_nothing() {
+    let w = world::oidc();
+    let _ttl = Ttl(GATE.write().await);
+    w.idp.access_ttl(3);
+    let s = svc_with("e2e_signin", Duration::from_secs(1)).await;
+    let cal = world::unique("gone");
+    let cell = s.cell(&cal, false).await;
+    for i in 0..3 {
+        Server::theirs().put(&cal, &format!("g{i}"), &ics(&format!("g{i}"), "x", 0, &[]));
+    }
+    let conn = s.propose("s1", vec![cell]).await;
+    s.go_live("s2", &conn.id).await;
+    same(&cal);
+    assert_eq!(s.svc.me(&s.person).await.expect("me").signin, None);
+
+    // a provider that is down: not a refusal, nothing is marked
+    w.idp.refresh_fails_with(Some(503));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let down = s.svc.run_now(&cx("s3"), &conn.id).await.expect("run");
+    assert!(
+        down.error
+            .as_deref()
+            .is_some_and(|e| !e.contains("sign in again")),
+        "unreachable, not signed out: {:?}",
+        down.error
+    );
+    assert_eq!(s.svc.me(&s.person).await.expect("me").signin, None);
+    w.idp.refresh_fails_with(None);
+
+    // the provider refuses the person's grant
+    w.idp.revoke_all();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (asked, refused) = w.idp.refresh_counts();
+    let gone = s.svc.run_now(&cx("s4"), &conn.id).await.expect("run");
+    assert!(
+        gone.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("sign in again")),
+        "the run says why: {:?}",
+        gone.error
+    );
+    assert_eq!(w.idp.refresh_counts(), (asked + 1, refused + 1));
+    let me = s.svc.me(&s.person).await.expect("me");
+    assert!(me.signin.is_some(), "the page asks for a sign-in");
+    assert_eq!(
+        me.connections[0].state, "live",
+        "the connection is not deleted or stopped"
+    );
+    assert!(
+        me.connections[0]
+            .last_run_error
+            .as_deref()
+            .is_some_and(|e| e.contains("sign in again"))
+    );
+    assert_eq!(me.pairs.len(), 1, "the pair is still there");
+    // no more asking while it is gone
+    let again = s.svc.run_now(&cx("s5"), &conn.id).await.expect("run");
+    assert!(
+        again
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("sign in again"))
+    );
+    assert_eq!(
+        w.idp.refresh_counts().0,
+        asked + 1,
+        "no request to the provider for a gone sign-in"
+    );
+    // nothing was removed anywhere
+    same(&cal);
+    assert_eq!(Server::ours().events(&cal).len(), 3);
+
+    // the person signs in again: the work goes on
+    sign_in(&s.grants, &s.person).await;
+    Server::theirs().put(&cal, "g9", &ics("g9", "After", 0, &[]));
+    let back = s.svc.run_now(&cx("s6"), &conn.id).await.expect("run");
+    assert_eq!(back.error, None, "{:?}", back.error);
+    assert_eq!(s.svc.me(&s.person).await.expect("me").signin, None);
+    same(&cal);
+    assert_eq!(Server::ours().events(&cal).len(), 4);
 }

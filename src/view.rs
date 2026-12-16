@@ -102,6 +102,8 @@ pub struct HoldRule {
 #[derive(Serialize, Clone, Debug)]
 pub struct MeView {
     pub person: String,
+    /// Set when the person has to sign in again before anything syncs: why. Nothing is deleted meanwhile.
+    pub signin: Option<String>,
     pub connections: Vec<ConnView>,
     pub calendars: Vec<CalView>,
     pub pairs: Vec<PairView>,

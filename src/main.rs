@@ -42,10 +42,10 @@ struct ServeArgs {
     /// Where the status files live (one per calendar pair)
     #[arg(long, env = "CALG_STATUS_DIR")]
     status_dir: PathBuf,
-    /// Secret files: ours/<person> and one per external account reference
+    /// Secret files: grant-key (32 random bytes in base64: the key that seals the kept sign-ins) and one per external account reference
     #[arg(long, env = "CALG_CREDENTIALS")]
     credentials: PathBuf,
-    /// The address of a person's calendar home on our server; {account} is the account name
+    /// The address of a person's calendar home on our server; {account} is the account name (people.<name>.server.account, else the person's name)
     #[arg(long, env = "CALG_OURS_URL")]
     ours_url: String,
     /// Where the page is served, for example https://sync.example.org

@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -75,9 +76,38 @@ impl SvcError {
 
 type Out<T> = Result<T, SvcError>;
 
+/// Why the endpoints of a connection cannot be made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointError {
+    /// The person's sign-in with the identity provider is gone: only they can fix it, by signing in again.
+    SignIn(String),
+    Other(String),
+}
+
+impl From<String> for EndpointError {
+    fn from(s: String) -> Self {
+        EndpointError::Other(s)
+    }
+}
+
+impl From<&str> for EndpointError {
+    fn from(s: &str) -> Self {
+        EndpointError::Other(s.to_owned())
+    }
+}
+
 /// Where the endpoints of a connection come from (the credential is read here and nowhere else).
 pub trait Wiring: Send + Sync + 'static {
-    fn endpoints(&self, person: &str, conn: &ConnRow) -> Result<Endpoints, String>;
+    fn endpoints(
+        &self,
+        person: &str,
+        conn: &ConnRow,
+    ) -> impl Future<Output = Result<Endpoints, EndpointError>> + Send;
+    /// Why the person has to sign in again (their own sign-in with the identity provider is what reaches our
+    /// server), or `None`.
+    fn signin(&self, _person: &PersonId) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
     /// The absolute path of the person's calendar home on our server.
     fn home(&self, person: &str) -> String;
     /// The declaration's entry for a connection, when it is declared.
@@ -90,13 +120,14 @@ pub trait Wiring: Send + Sync + 'static {
 pub struct NoServers;
 
 impl Wiring for NoServers {
-    fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, String> {
+    async fn endpoints(&self, _: &str, _: &ConnRow) -> Result<Endpoints, EndpointError> {
         use crate::engine::{Access, Secret};
         let a = Access {
             url: "http://127.0.0.1:1/".into(),
             start: Default::default(),
             user: "nobody".into(),
             secret: Secret::new("none"),
+            bearer: None,
         };
         Ok(Endpoints {
             ours: a.clone(),
@@ -482,8 +513,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             })
             .collect();
         let (max_removals, max_percent) = rec.limit(person).await?;
+        let signin = self.inner.wiring.signin(person).await;
         Ok(MeView {
             person: name,
+            signin,
             connections: conns.iter().map(ConnView::of).collect(),
             calendars,
             pairs,
@@ -552,9 +585,16 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .person_name(&conn.person)
             .await?
             .unwrap_or_default();
-        self.inner.wiring.endpoints(&name, conn).map_err(|e| {
-            Refusal::unavailable(format!("the connection cannot be reached: {e}")).into()
-        })
+        match self.inner.wiring.endpoints(&name, conn).await {
+            Ok(e) => Ok(e),
+            Err(EndpointError::SignIn(why)) => Err(SvcError::named(
+                Refusal::unavailable(format!("sign in again: {why}")),
+                "signin",
+            )),
+            Err(EndpointError::Other(e)) => {
+                Err(Refusal::unavailable(format!("the connection cannot be reached: {e}")).into())
+            }
+        }
     }
 
     fn run_of(
@@ -924,7 +964,28 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         if conn.state != ConnectionState::Live {
             return Err(Refusal::conflict("only a live connection runs").into());
         }
-        let endpoints = self.endpoints_of(&conn).await?;
+        let endpoints = match self.endpoints_of(&conn).await {
+            Ok(e) => e,
+            // the person's sign-in is gone: the run fails the way an unreachable server does (one row, shown on the page)
+            Err(e) if e.kind == "signin" => {
+                let why = e.refusal.reason.clone();
+                let why = why
+                    .strip_prefix("sign in again: ")
+                    .unwrap_or(&why)
+                    .to_owned();
+                return self
+                    .failed(
+                        &conn,
+                        &EngineError {
+                            fault: Fault::SignIn,
+                            message: why,
+                            retry_after: None,
+                        },
+                    )
+                    .await;
+            }
+            Err(e) => return Err(e),
+        };
         self.run_locked(cx, connection, Mode::Scheduled, flag, endpoints)
             .await
     }
@@ -1027,6 +1088,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let rec = &self.inner.rec;
         let text = match e.fault {
             Fault::Login => format!("the login was refused: {}", e.message),
+            Fault::SignIn => format!("sign in again: {}", e.message),
             Fault::Busy => format!("the server asked for less traffic: {}", e.message),
             Fault::Other => e.message.clone(),
         };
@@ -1039,7 +1101,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             uid: String::new(),
             flow: None,
             kind: Kind::Error,
-            title: format!("{} could not be reached", conn.login),
+            title: match e.fault {
+                Fault::SignIn => format!("{} waits for you to sign in again", conn.login),
+                _ => format!("{} could not be reached", conn.login),
+            },
             detail: text.clone(),
             ok: false,
             from: None,
@@ -1497,6 +1562,26 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let ext = self.inner.wiring.declared(&name, &conn);
         let home = self.inner.wiring.home(&name);
         Ok(declare::reconcile(rec, &conn, ext.as_ref(), &home, &seen).await?)
+    }
+
+    /// What waited for a person's sign-in goes on: their live connections run now, and the calendars of the ones
+    /// not yet confirmed are read (the declaration is applied at the start, before anybody has signed in).
+    pub async fn after_sign_in(&self, person: &PersonId) {
+        let Ok(conns) = self.inner.rec.connections(person).await else {
+            return;
+        };
+        for c in conns {
+            match c.state {
+                ConnectionState::Live => self.kick(&c.id),
+                ConnectionState::Proposed => {
+                    let svc = self.clone();
+                    tokio::spawn(async move {
+                        let _ = svc.refresh(&c.id).await;
+                    });
+                }
+                ConnectionState::Stopped => {}
+            }
+        }
     }
 
     /// Wakes the timer of a connection: a run now.

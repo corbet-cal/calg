@@ -1,14 +1,160 @@
 //! The local world of the end-to-end tests: our server (Stalwart), theirs (Radicale) and the mail sink, as
 //! `tests/e2e/run.sh` starts them. Plain blocking HTTP is enough for fixtures.
 #![allow(dead_code)]
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use calg::b64;
-use calg::engine::{Access, Endpoints, Secret, Start};
+use calg::engine::{Access, Bearer, BearerError, Endpoints, Secret, Start};
 
 pub fn env(k: &str) -> String {
     std::env::var(k)
         .unwrap_or_else(|_| panic!("{k} is not set: run the e2e tests through tests/e2e/run.sh"))
+}
+
+/// The identity provider of the local world and our server's directory that takes it (Stalwart 1.2.4, an Oidc
+/// directory as in production: the issuer, the audiences it accepts, the claim `mailbox` names the account). It
+/// runs on a runtime of its own that lives as long as the process: every test shares it.
+pub const IDP_ADDR: &str = "127.0.0.1:9100";
+/// The client of the sync page at the identity provider, and the only audience our server accepts.
+pub const CLIENT: &str = "calg";
+pub const SCOPE: &str = "openid profile offline_access";
+
+pub struct OidcWorld {
+    pub idp: crate::idp::Idp,
+    /// An access token of alice for the client (an hour), for fixtures and for the engine tests.
+    pub fixture_token: String,
+}
+
+fn jmap(call: serde_json::Value) -> serde_json::Value {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = agent
+        .post("http://127.0.0.1:8080/jmap")
+        .header(
+            "Authorization",
+            format!("Basic {}", b64::encode(b"admin:adminpw")),
+        )
+        .header("Content-Type", "application/json")
+        .send(call.to_string())
+        .expect("jmap");
+    serde_json::from_str(&r.body_mut().read_to_string().expect("jmap body")).expect("jmap answer")
+}
+
+fn jmap_ok(methods: serde_json::Value) -> serde_json::Value {
+    let answer = jmap(serde_json::json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+        "methodCalls": methods,
+    }));
+    for m in answer["methodResponses"].as_array().expect("responses") {
+        assert_ne!(m[0], "error", "jmap: {answer}");
+        for k in ["notCreated", "notUpdated"] {
+            assert!(
+                m[1][k].as_object().is_none_or(|o| o.is_empty()),
+                "jmap {k}: {answer}"
+            );
+        }
+    }
+    answer
+}
+
+/// Starts the provider and points our server at it (once per process). Our server then takes only the bearer
+/// tokens of that provider for an account (the claim `mailbox`) and only for the audience `calg`.
+pub fn oidc() -> &'static OidcWorld {
+    static WORLD: OnceLock<OidcWorld> = OnceLock::new();
+    WORLD.get_or_init(|| {
+        // a thread of its own owns the provider's runtime for the life of the process
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("the provider's runtime");
+            rt.block_on(async {
+                let idp =
+                    crate::idp::start_on(IDP_ADDR, "alice", Some("alice@test.local")).await;
+                tx.send(idp).expect("hand over the provider");
+                std::future::pending::<()>().await
+            })
+        });
+        let idp = rx.recv().expect("the provider");
+        if std::env::var_os("CALG_E2E_TRACE").is_some() {
+            // for a failing run: what our server says about every sign-in (the log is `sw.log` of the world)
+            jmap_ok(serde_json::json!([
+                ["x:Tracer/set", { "create": { "t": { "@type": "Stdout", "enable": true, "level": "debug", "ansi": false, "buffered": false } } }, "t"],
+                ["x:Action/set", { "create": { "r": { "@type": "ReloadSettings" } } }, "r"]
+            ]));
+        }
+        let made = jmap_ok(serde_json::json!([[
+            "x:Directory/set",
+            { "create": { "d": {
+                "@type": "Oidc",
+                "description": "the local identity provider",
+                "issuerUrl": idp.base,
+                "acceptedAudiences": { CLIENT: true },
+                "claimUsername": "mailbox",
+                "opaqueTokenValidation": "none",
+                "skipAudienceValidation": false,
+                "unscopedTokens": "interoperable",
+                "allowIdTokenClaims": false,
+                "allowInvalidCerts": false,
+                "trustedProvider": false,
+                "lenientIssuerMatch": false
+            } } },
+            "a"
+        ]]));
+        let id = made["methodResponses"][0][1]["created"]["d"]["id"]
+            .as_str()
+            .expect("the directory's id")
+            .to_owned();
+        jmap_ok(serde_json::json!([[
+            "x:Authentication/set",
+            { "update": { "singleton": { "directoryId": id } } },
+            "b"
+        ]]));
+        // as the deployment's job does: the settings are read again, then the caches are emptied
+        jmap_ok(serde_json::json!([[
+            "x:Action/set",
+            { "create": { "r": { "@type": "ReloadSettings" } } },
+            "r"
+        ]]));
+        jmap_ok(serde_json::json!([[
+            "x:Action/set",
+            { "create": { "c": { "@type": "InvalidateCaches" } } },
+            "c"
+        ]]));
+        let (fixture_token, _) = idp.issue(CLIENT, SCOPE);
+        OidcWorld {
+            idp,
+            fixture_token,
+        }
+    })
+}
+
+/// A token that is never renewed: the engine tests run for seconds.
+pub struct FixedBearer(pub String);
+
+impl fmt::Debug for FixedBearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FixedBearer")
+    }
+}
+
+impl Bearer for FixedBearer {
+    fn token(&self) -> Pin<Box<dyn Future<Output = Result<Secret, BearerError>> + Send + '_>> {
+        Box::pin(std::future::ready(Ok(Secret::new(self.0.clone()))))
+    }
 }
 
 #[derive(Clone)]
@@ -18,15 +164,19 @@ pub struct Server {
     pub pass: String,
     /// Stalwart makes calendars with an extended MKCOL, Radicale with MKCALENDAR.
     pub mkcol: bool,
+    /// A bearer token instead of the password.
+    pub bearer: Option<String>,
 }
 
 impl Server {
+    /// Our server, reached the way production reaches it: with the person's access token from the identity provider.
     pub fn ours() -> Server {
         Server {
             base: env("CALG_E2E_OURS"),
             user: env("CALG_E2E_OURS_USER"),
-            pass: env("CALG_E2E_OURS_PASS"),
+            pass: String::new(),
             mkcol: true,
+            bearer: Some(oidc().fixture_token.clone()),
         }
     }
     pub fn theirs() -> Server {
@@ -35,6 +185,7 @@ impl Server {
             user: env("CALG_E2E_THEIRS_USER"),
             pass: env("CALG_E2E_THEIRS_PASS"),
             mkcol: false,
+            bearer: None,
         }
     }
     pub fn access(&self) -> Access {
@@ -43,6 +194,10 @@ impl Server {
             start: Start::Home,
             user: self.user.clone(),
             secret: Secret::new(self.pass.clone()),
+            bearer: self
+                .bearer
+                .clone()
+                .map(|t| Arc::new(FixedBearer(t)) as Arc<dyn Bearer>),
         }
     }
     /// The path of the collection home, as a server writes it.
@@ -58,10 +213,13 @@ impl Server {
     }
 
     fn auth(&self) -> String {
-        format!(
-            "Basic {}",
-            b64::encode(format!("{}:{}", self.user, self.pass).as_bytes())
-        )
+        match &self.bearer {
+            Some(t) => format!("Bearer {t}"),
+            None => format!(
+                "Basic {}",
+                b64::encode(format!("{}:{}", self.user, self.pass).as_bytes())
+            ),
+        }
     }
 
     fn call(
