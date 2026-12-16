@@ -36,7 +36,7 @@ log = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "form"] }
 tokio-postgres = "0.7"
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 # TLS to the database (the pgEdge letters accept only TLS); rustls with the ring provider, like the HTTP client
 tokio-postgres-rustls = { version = "0.14", default-features = false }
 inotify = { version = "0.11", default-features = false, features = ["stream"] }
