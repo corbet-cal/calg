@@ -228,7 +228,7 @@ dependencies = [
 [[package]]
 name = "call"
 version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-cal/call.git?rev=5e3421911f0c19b8a0715b00cf0926f8455f1250#5e3421911f0c19b8a0715b00cf0926f8455f1250"
+source = "git+https://git.corbet.ch/corbet-cal/call.git?rev=f301c906c8c5d15319d31adfa7945665f8c13a05#f301c906c8c5d15319d31adfa7945665f8c13a05"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
