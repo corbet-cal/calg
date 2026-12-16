@@ -1,5 +1,9 @@
 # calg
 
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
 Gateway tool of the calendar family. It makes the [Keeper](https://keeper.sh) sync app (the calendar bridge to outside calendars such as iCloud) hold a **declaration** of which calendars are copied into which, and reports drift.
 
 Keeper keeps its accounts, calendars and copy rules in its own database and offers them to people in a web interface. The same rules are reachable with a personal API token (`/api/v1`, written against Keeper 2.34.5). `calg` uses only that interface, so what it makes and what a person makes in the web interface are the same rows.

@@ -1,0 +1,20 @@
+schema = 1
+project = "calg"
+
+[render]
+render_schema = 3
+
+# Formatting, Clippy with warnings denied and the tests. The end-to-end tests (tests/e2e.rs) are #[ignore]d and run
+# by hand through tests/e2e/run.sh; the page (web/) is built by the release, not here.
+[checks.test]
+kind = "cargo"
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+[surface]
+keep = { ".forgejo/workflows/release.yml" = "the release of calg, run by hand-pushed version tags; it publishes the binary and the container image" }
