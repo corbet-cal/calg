@@ -59,35 +59,42 @@ async fn call(
 ) -> Reply {
     let method = method.to_owned();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(30))
-            .build();
-        let mut req = agent.request(&method, &url);
+        // Redirects and error statuses are answers the tests look at.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true)
+            .build()
+            .into();
+        let mut req = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(&url);
         for (k, v) in &headers {
-            req = req.set(k, v);
+            req = req.header(k, v);
         }
         let res = match body {
-            Some(b) => req
-                .set("Content-Type", "application/json")
-                .send_string(&b.to_string()),
-            None => req.call(),
+            Some(b) => agent.run(
+                req.header("Content-Type", "application/json")
+                    .body(b.to_string())
+                    .expect("request"),
+            ),
+            None => agent.run(req.body(()).expect("request")),
         };
-        let r = match res {
+        let mut r = match res {
             Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
             Err(e) => panic!("{method} {url}: {e}"),
         };
-        let status = r.status();
+        let status = r.status().as_u16();
         let headers = r
-            .headers_names()
+            .headers()
             .iter()
-            .map(|n| (n.clone(), r.header(n).unwrap_or("").to_owned()))
+            .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap_or("").to_owned()))
             .collect();
         Reply {
             status,
             headers,
-            body: r.into_string().unwrap_or_default(),
+            body: r.body_mut().read_to_string().unwrap_or_default(),
         }
     })
     .await
@@ -592,16 +599,23 @@ async fn ticks_the_declared_lock_review_and_the_stream_with_replay() {
     let url = stream_url.clone();
     let reader = std::thread::spawn(move || {
         let r = ureq::get(&url)
-            .set("Cookie", &cookie_h)
-            .timeout(Duration::from_secs(20))
+            .header("Cookie", &cookie_h)
+            .config()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build()
             .call()
             .expect("stream");
+        let content_type = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
         assert!(
-            r.content_type().starts_with("text/event-stream"),
-            "{}",
-            r.content_type()
+            content_type.starts_with("text/event-stream"),
+            "{content_type}"
         );
-        let mut lines = BufReader::new(r.into_reader()).lines();
+        let mut lines = BufReader::new(r.into_body().into_reader()).lines();
         let (mut id, mut data) = (String::new(), String::new());
         while let Some(Ok(l)) = lines.next() {
             if let Some(v) = l.strip_prefix("id:") {
@@ -653,13 +667,18 @@ async fn ticks_the_declared_lock_review_and_the_stream_with_replay() {
     let got = tokio::task::spawn_blocking({
         let url = stream_url.clone();
         move || {
-            let mut req = ureq::get(&url).timeout(Duration::from_secs(10));
+            let mut req = ureq::get(&url);
             for (k, v) in &hs {
-                req = req.set(k, v);
+                req = req.header(k, v);
             }
-            let r = req.call().expect("stream");
+            let r = req
+                .config()
+                .timeout_global(Some(Duration::from_secs(10)))
+                .build()
+                .call()
+                .expect("stream");
             let mut ids = Vec::new();
-            for l in BufReader::new(r.into_reader())
+            for l in BufReader::new(r.into_body().into_reader())
                 .lines()
                 .map_while(Result::ok)
             {

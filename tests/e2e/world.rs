@@ -85,18 +85,25 @@ impl Server {
                     .and_then(|r| r.split('/').next())
                     .unwrap_or("")
         );
-        let mut req = ureq::request(method, &url)
-            .set("Authorization", &self.auth())
-            .timeout(Duration::from_secs(30));
+        // Error statuses are answers here, and the WebDAV methods are not the standard ones.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true)
+            .build()
+            .into();
+        let mut req = ureq::http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("Authorization", self.auth());
         for (k, v) in headers {
-            req = req.set(k, v);
+            req = req.header(*k, *v);
         }
-        match req.send_string(body) {
-            Ok(r) => {
-                let s = r.status();
-                (s, r.into_string().unwrap_or_default())
+        match agent.run(req.body(body.to_owned()).expect("request")) {
+            Ok(mut r) => {
+                let s = r.status().as_u16();
+                (s, r.body_mut().read_to_string().unwrap_or_default())
             }
-            Err(ureq::Error::Status(s, r)) => (s, r.into_string().unwrap_or_default()),
             Err(e) => panic!("{method} {url}: {e}"),
         }
     }

@@ -890,15 +890,16 @@ async fn calg_serve_applies_the_declaration_and_proposes_without_syncing() {
     let url = format!("http://127.0.0.1:{port}");
     let (status, body) = tokio::task::spawn_blocking(move || {
         let r = ureq::get(&format!("{url}/api/me")).call();
-        let (s1, _) = match r {
-            Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
-            Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+        let s1 = match r {
+            Ok(r) => r.status().as_u16(),
+            Err(ureq::Error::StatusCode(c)) => c,
             Err(e) => panic!("{e}"),
         };
         let h = ureq::get(&format!("{url}/healthz"))
             .call()
             .expect("healthz")
-            .status();
+            .status()
+            .as_u16();
         (s1, h)
     })
     .await

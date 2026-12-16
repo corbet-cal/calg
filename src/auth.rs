@@ -149,10 +149,13 @@ impl Auth {
             oidc.issuer.trim_end_matches('/')
         );
         let body = ureq::get(&url)
-            .timeout(Duration::from_secs(15))
+            .config()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
             .call()
             .map_err(|e| format!("the identity provider: {e}"))?
-            .into_string()
+            .into_body()
+            .read_to_string()
             .map_err(|e| format!("the identity provider: {e}"))?;
         let v: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("the identity provider: {e}"))?;
@@ -221,8 +224,10 @@ impl Auth {
             .filter(|p| p.expires > Instant::now())
             .ok_or("this sign-in was not started here, or it took too long")?;
         let resp = ureq::post(&p.token)
-            .timeout(Duration::from_secs(20))
-            .send_form(&[
+            .config()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build()
+            .send_form([
                 ("grant_type", "authorization_code"),
                 ("code", code),
                 ("redirect_uri", &oidc.redirect()),
@@ -230,13 +235,14 @@ impl Auth {
                 ("code_verifier", &pending.verifier),
             ])
             .map_err(|e| match e {
-                ureq::Error::Status(c, _) => {
+                ureq::Error::StatusCode(c) => {
                     format!("the identity provider refused the code ({c})")
                 }
                 other => format!("the identity provider: {other}"),
             })?;
         let body = resp
-            .into_string()
+            .into_body()
+            .read_to_string()
             .map_err(|e| format!("the identity provider: {e}"))?;
         let v: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("the identity provider: {e}"))?;
@@ -295,10 +301,13 @@ impl Auth {
 
     fn read_keys(&self, p: &Provider) -> Result<(Vec<jwt::Key>, Instant), String> {
         let body = ureq::get(&p.jwks)
-            .timeout(Duration::from_secs(15))
+            .config()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
             .call()
             .map_err(|e| format!("the identity provider's keys: {e}"))?
-            .into_string()
+            .into_body()
+            .read_to_string()
             .map_err(|e| format!("the identity provider's keys: {e}"))?;
         let doc: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| format!("the identity provider's keys: {e}"))?;

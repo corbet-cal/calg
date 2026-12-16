@@ -279,39 +279,43 @@ impl Client {
         Client {
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
-            agent: ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(30))
+            // Error statuses come back as responses: `call` reads the body of a refusal to name it.
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .user_agent("calg/0.1")
-                .build(),
+                .http_status_as_error(false)
+                .build()
+                .into(),
         }
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let req = self
-            .agent
-            .request(method, &format!("{}{}", self.base, path))
-            .set("Authorization", &format!("Bearer {}", self.token));
+        let req = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{}", self.base, path))
+            .header("Authorization", format!("Bearer {}", self.token));
         let res = match body {
-            Some(b) => req
-                .set("Content-Type", "application/json")
-                .send_string(&b.to_string()),
-            None => req.call(),
+            Some(b) => self.agent.run(
+                req.header("Content-Type", "application/json")
+                    .body(b.to_string())?,
+            ),
+            None => self.agent.run(req.body(())?),
         };
         match res {
-            Ok(r) => {
-                let t = r.into_string()?;
+            Ok(mut r) => {
+                let code = r.status().as_u16();
+                let t = r.body_mut().read_to_string().unwrap_or_default();
+                if r.status().is_client_error() || r.status().is_server_error() {
+                    bail!(
+                        "{method} {path} answered {code}: {}",
+                        t.chars().take(200).collect::<String>()
+                    )
+                }
                 if t.trim().is_empty() {
                     Ok(Value::Null)
                 } else {
                     Ok(serde_json::from_str(&t).unwrap_or(Value::Null))
                 }
-            }
-            Err(ureq::Error::Status(code, r)) => {
-                let t = r.into_string().unwrap_or_default();
-                bail!(
-                    "{method} {path} answered {code}: {}",
-                    t.chars().take(200).collect::<String>()
-                )
             }
             Err(e) => Err(anyhow!("{method} {path}: {e}")),
         }
