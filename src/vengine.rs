@@ -167,6 +167,32 @@ pub fn title(item: &Item) -> String {
         .unwrap_or_else(|| "(no title)".into())
 }
 
+/// The one line a listing logs when calendars share a last path segment (the library would name them the same, calg
+/// keeps them apart by their whole address): the full addresses of every such group, never a credential. `None`
+/// when no two calendars share one.
+pub fn shared_segment_note(cals: &[DiscCal]) -> Option<String> {
+    let last = |h: &str| norm_href(h).rsplit('/').next().unwrap_or("").to_owned();
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for c in cals {
+        let seg = last(&c.href);
+        match groups.iter_mut().find(|(s, _)| *s == seg) {
+            Some((_, v)) => v.push(&c.href),
+            None => groups.push((seg, vec![&c.href])),
+        }
+    }
+    let clashing: Vec<String> = groups
+        .iter()
+        .filter(|(_, v)| v.len() > 1)
+        .map(|(_, v)| v.join(" "))
+        .collect();
+    (!clashing.is_empty()).then(|| {
+        format!(
+            "calg: calendars share a last path segment and are kept apart by their whole address: {}",
+            clashing.join(" | ")
+        )
+    })
+}
+
 /// A collection address compared without the spelling of its percent escapes or its trailing slash.
 pub fn norm_href(h: &str) -> String {
     let b = h.as_bytes();
@@ -475,6 +501,9 @@ impl VEngine {
                     });
                 out.push(DiscCal { href: c.href, name });
             }
+        }
+        if let Some(note) = shared_segment_note(&out) {
+            eprintln!("{note}");
         }
         Ok(out)
     }

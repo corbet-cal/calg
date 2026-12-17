@@ -536,3 +536,96 @@ async fn pairs_on_both_clashing_calendars_run_side_by_side() {
     assert_eq!(ours.events(B_DEFAULT), vec!["f1.ics".to_owned()]);
     assert!(ours.events(A_WORK).is_empty());
 }
+
+// ---- the log line of a shared last segment -----------------------------------------------------------------
+
+const MARK: &str = "share a last path segment";
+
+#[test]
+fn the_note_names_every_address_of_a_clash_and_only_then() {
+    let cal = |h: &str| calg::engine::DiscCal {
+        href: h.to_owned(),
+        name: String::new(),
+    };
+    let note = calg::vengine::shared_segment_note(&[
+        cal(A_DEFAULT),
+        cal(A_WORK),
+        cal("/dav/cal/bob@x.test/default/"),
+    ])
+    .expect("a clash");
+    // the escape spelling does not matter, and both full addresses are named, in one line
+    assert!(
+        note.contains(A_DEFAULT) && note.contains("/dav/cal/bob@x.test/default/"),
+        "{note}"
+    );
+    assert!(!note.contains("work") && !note.contains('\n'), "{note}");
+    assert!(calg::vengine::shared_segment_note(&[cal(A_DEFAULT), cal(A_WORK)]).is_none());
+    assert!(calg::vengine::shared_segment_note(&[]).is_none());
+}
+
+/// The child of the next test: it discovers and its stderr is what the parent reads. Not a test of its own.
+#[tokio::test]
+#[ignore = "run by the test that reads its stderr"]
+async fn child_discovers_one_home() {
+    let Ok(kind) = std::env::var("CALG_LISTING_CHILD") else {
+        return;
+    };
+    let ours = if kind == "clash" {
+        ours().await
+    } else {
+        serve(&[(A_DEFAULT, "Alice"), (A_WORK, "Work")]).await
+    };
+    let theirs = serve(&[("/dav/cal/t1/", "T1")]).await;
+    let dir = tempfile::tempdir().expect("status dir");
+    VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Home, HOME),
+        })
+        .await
+        .expect("discover");
+}
+
+fn stderr_lines_of_child(kind: &str) -> Vec<String> {
+    let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args([
+            "--ignored",
+            "--exact",
+            "child_discovers_one_home",
+            "--nocapture",
+        ])
+        .env("CALG_LISTING_CHILD", kind)
+        .output()
+        .expect("child");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| l.contains(MARK))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_listing_logs_one_line_for_a_shared_last_segment_and_none_otherwise() {
+    let clash = stderr_lines_of_child("clash");
+    assert_eq!(
+        clash.len(),
+        1,
+        "one line per listing, not per calendar: {clash:?}"
+    );
+    assert!(
+        clash[0].contains("/dav/cal/alice@x.test/default/")
+            && clash[0].contains("/dav/cal/bob@x.test/default/"),
+        "{clash:?}"
+    );
+    assert!(
+        !clash[0].to_lowercase().contains("authorization") && !clash[0].contains("Basic"),
+        "no credential: {clash:?}"
+    );
+    let plain = stderr_lines_of_child("plain");
+    assert!(plain.is_empty(), "{plain:?}");
+}
