@@ -3,3 +3,5 @@
 /web/dist
 /web/test-results
 /release-out
+/.npm-cache
+/.pw-browsers

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from "./api";
   import { act, app, preview } from "./store.svelte";
-  import { ago, providerName } from "./util";
+  import { ago, providerName, stateWord } from "./util";
 
   const me = $derived(app.me!);
   const count = (id: string, f: (s: string) => boolean) => me.pairs.filter((p) => p.connection === id && f(p.state)).length;
@@ -9,13 +9,14 @@
 </script>
 
 <p class="muted">
-  Nothing is copied until you confirm a connection and read what will happen. Stop refuses every further change at
-  once; a change already being sent completes; nothing is deleted; Resume shows a preview first. Changes on the outside account arrive within five minutes.
+  Your calendars on our server and at your other account are kept the same in both directions: a change on one side
+  appears on the other. Nothing happens until you press Check and switch on and agree to what you see. Stop halts it
+  at once; nothing is deleted. Changes made at the other account arrive within five minutes.
 </p>
 
 <table class="list">
   <thead>
-    <tr><th>Connection</th><th>State</th><th>Pairs</th><th>Last run</th><th></th></tr>
+    <tr><th>Account</th><th>Status</th><th>Calendars</th><th>Last checked</th><th></th></tr>
   </thead>
   <tbody>
     {#each me.connections as c (c.id)}
@@ -27,29 +28,29 @@
         </td>
         <td>
           <span class="dot {c.state}" aria-hidden="true"></span>
-          <span data-testid="state-{c.provider}">{c.state}</span>
+          <span data-testid="state-{c.provider}">{stateWord[c.state] ?? c.state}</span>
           {#if c.reason}<div class="muted">{c.reason}</div>{/if}
         </td>
         <td>
-          {count(c.id, (s) => s === "live" || s === "held")} live,
-          {count(c.id, (s) => s === "proposed")} proposed{#if held}, <span class="warn">{held} held</span>{/if}
+          {count(c.id, (s) => s === "live" || s === "held")} kept the same,
+          {count(c.id, (s) => s === "proposed")} suggested{#if held}, <span class="warn">{held} paused</span>{/if}
         </td>
         <td>
-          {#if c.last_run_error}<span class="fail">failed: {c.last_run_error}</span>
+          {#if c.last_run_error}<span class="fail">problem: {c.last_run_error}</span>
           {:else}{ago(c.last_run_at, app.now)}{/if}
         </td>
         <td class="actions">
           {#if c.state === "proposed"}
-            <button class="primary" onclick={() => preview.open(`/api/connections/${c.id}/confirm`)}>Confirm</button>
+            <button class="primary" onclick={() => preview.open(`/api/connections/${c.id}/confirm`)}>Check and switch on</button>
           {:else if c.state === "live"}
             <button class="danger" onclick={() => stop(c.id)}>Stop</button>
           {:else}
-            <button class="primary" onclick={() => preview.open(`/api/connections/${c.id}/resume`)}>Resume</button>
+            <button class="primary" onclick={() => preview.open(`/api/connections/${c.id}/resume`)}>Check and switch on again</button>
           {/if}
         </td>
       </tr>
     {:else}
-      <tr><td colspan="5" class="muted">No connections declared yet.</td></tr>
+      <tr><td colspan="5" class="muted">No account is set up yet.</td></tr>
     {/each}
   </tbody>
 </table>

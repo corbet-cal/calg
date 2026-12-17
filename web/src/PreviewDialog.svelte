@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { Counts, PairPreview } from "./api";
+  import type { PairPreview, Side } from "./api";
   import { app, preview } from "./store.svelte";
+  import { countWords, nameOfProvider } from "./util";
 
   let dlg: HTMLDialogElement;
   let winner = $state<"ours" | "theirs" | "">("");
@@ -9,7 +10,17 @@
   const p = $derived(app.preview);
   const conn = $derived(app.me?.connections.find((c) => c.id === p?.connection));
   const total = (f: (x: PairPreview) => number) => p?.pairs.reduce((n, x) => n + f(x), 0) ?? 0;
-  const verb = { confirm: "Confirm", resume: "Resume", review: "Release held pair" };
+  const provider = $derived(nameOfProvider(conn?.provider));
+  const heading = $derived(
+    p?.intent === "review"
+      ? `Paused calendar: ${provider} ${conn?.login ?? ""}`
+      : `Before anything changes: ${provider} ${conn?.login ?? ""}`,
+  );
+  // whose copy is kept, and which version is replaced, in words
+  const keepOf = (s: Side) => (s === "ours" ? "our server's" : `${provider}'s`);
+  const versionOf = (s: Side) => (s === "ours" ? "the version on our server" : `the ${provider} version`);
+  const upper = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+  const opWord = { add: "new", change: "changed", remove: "removed" };
 
   $effect(() => {
     void p?.id; // a new plan asks again
@@ -23,46 +34,44 @@
     await preview.execute(winner || undefined);
     busy = false;
   }
-  const counts = (c: Counts) => `+${c.add} ~${c.change} -${c.remove}`;
+  const counts = countWords;
 </script>
 
 <dialog bind:this={dlg} onclose={() => preview.close()} aria-labelledby="pv-title">
   {#if p}
-    <h2 id="pv-title">{verb[p.intent]}: {conn?.provider} {conn?.login}</h2>
-    <p class="muted">Nothing has been written yet. +added ~changed -removed, per direction.</p>
-    {#if app.stale}<p class="banner">The plan changed while you were reading. Read it again before you execute.</p>{/if}
+    <h2 id="pv-title">{heading}</h2>
+    <p class="muted">Nothing has changed yet. This is what will happen:</p>
+    {#if app.stale}<p class="banner">Something changed while you were reading. Please read it again before you press Do it.</p>{/if}
 
     <table class="list">
-      <thead><tr><th>Pair</th><th>To us</th><th>To them</th></tr></thead>
+      <thead><tr><th>Calendar</th><th>Onto our server</th><th>Onto {provider}</th></tr></thead>
       <tbody>
         {#each p.pairs as x (x.pair)}
           <tr class:held={x.held}>
             <td>
               {x.ours_name} &harr; {x.theirs_name}
-              {#if x.held}<div class="warn">held: {x.held_reason}</div>{/if}
+              {#if x.held}<div class="warn">paused: {x.held_reason}</div>{/if}
               {#if x.items?.length}
                 <details>
-                  <summary>titles</summary>
+                  <summary>show the events</summary>
                   <ul class="items">
-                    {#each x.items as i}<li>{i.direction === "in" ? "to us" : "to them"}: {i.op} {i.title}</li>{/each}
+                    {#each x.items as i}<li>{i.direction === "in" ? "onto our server" : `onto ${provider}`}: {opWord[i.op] ?? i.op} {i.title}</li>{/each}
                     {#if x.truncated}<li class="muted">and more</li>{/if}
                   </ul>
                 </details>
               {/if}
               {#each x.conflicts ?? [] as c}
-                {@const sideName = { ours: "our server", theirs: "the outside account" }}
-                {@const copyName = { ours: "server's", theirs: "outside" }}
                 {@const known = c.loser === "ours" ? "theirs" : "ours"}
                 {@const other = c.loser}
                 <div class="warn small" data-testid="conflict">
-                  conflict: {c.title}.
+                  Changed on both sides: {c.title}.
                   {#if p.first_run && !winner}
-                    If {sideName[known]} wins, the {copyName[other]} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
-                    If {sideName[other]} wins, the {copyName[known]} copy loses.
+                    If you keep {keepOf(known)}, {versionOf(other)} is replaced.{c.loser_text ? ` It said: ${c.loser_text}.` : ""}
+                    If you keep {keepOf(other)}, {versionOf(known)} is replaced.
                   {:else if p.first_run && winner !== known}
-                    The {copyName[winner === "ours" ? "theirs" : "ours"]} copy loses.
+                    {upper(versionOf(winner === "ours" ? "theirs" : "ours"))} is replaced.
                   {:else}
-                    The {copyName[other]} copy loses.{c.loser_text ? ` It said: ${c.loser_text}` : ""}
+                    {upper(versionOf(other))} is replaced.{c.loser_text ? ` It said: ${c.loser_text}.` : ""}
                   {/if}
                 </div>
               {/each}
@@ -83,9 +92,9 @@
 
     {#if p.first_run}
       <fieldset>
-        <legend>First run: if both sides hold the same event differently, which one wins?</legend>
-        <label><input type="radio" name="winner" value="ours" bind:group={winner} /> Our server wins</label>
-        <label><input type="radio" name="winner" value="theirs" bind:group={winner} /> The outside account wins</label>
+        <legend>The first time: if the same event looks different on both sides, which one should be kept?</legend>
+        <label><input type="radio" name="winner" value="ours" bind:group={winner} /> Keep our server's</label>
+        <label><input type="radio" name="winner" value="theirs" bind:group={winner} /> Keep {provider}'s</label>
       </fieldset>
     {/if}
 
@@ -96,7 +105,7 @@
         disabled={busy || (p.first_run && !winner)}
         onclick={run}
       >
-        Execute
+        Do it
       </button>
     </div>
   {/if}

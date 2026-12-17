@@ -7,52 +7,58 @@ const shot = (page: Page, project: string, name: string) =>
 test.beforeEach(async ({ page, request }) => {
   await request.post("/__reset");
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Calendar sync" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your calendars, the same everywhere" })).toBeVisible();
 });
 
 const tab = (page: Page, name: string) => page.getByRole("tab", { name }).click();
 const dialog = (page: Page) => page.getByRole("dialog");
 
-test("Confirm a proposed connection goes through the preview", async ({ page }, info) => {
+test("Check and switch on goes through the preview", async ({ page }, info) => {
   const row = page.locator('tr[data-conn="fastmail"]');
-  await expect(row.getByTestId("state-fastmail")).toHaveText("proposed");
-  await row.getByRole("button", { name: "Confirm" }).click();
+  await expect(row.getByTestId("state-fastmail")).toHaveText("waiting for you");
+  await shot(page, info.project.name, "accounts");
+  await row.getByRole("button", { name: "Check and switch on" }).click();
 
   await expect(dialog(page)).toBeVisible();
-  await expect(dialog(page)).toContainText("Nothing has been written yet");
-  await expect(dialog(page)).toContainText("conflict: Interview with Acme");
+  await expect(dialog(page)).toContainText("Nothing has changed yet");
+  await expect(dialog(page)).toContainText("Changed on both sides: Interview with Acme");
   // until the winner is chosen the loser is named only as "if <side> wins"
-  await expect(dialog(page).getByTestId("conflict")).toContainText("If our server wins, the outside copy loses.");
-  await expect(dialog(page).getByTestId("conflict")).toContainText("If the outside account wins, the server's copy loses.");
-  const execute = dialog(page).getByRole("button", { name: "Execute" });
+  await expect(dialog(page).getByTestId("conflict")).toContainText("If you keep our server's, the Fastmail version is replaced.");
+  await expect(dialog(page).getByTestId("conflict")).toContainText("If you keep Fastmail's, the version on our server is replaced.");
+  const execute = dialog(page).getByRole("button", { name: "Do it" });
   await expect(execute).toBeDisabled(); // the first run needs a winner
+  if (shots) {
+    // tall enough for the whole dialog in the picture, with one list of events open
+    await page.setViewportSize({ width: 1280, height: 1300 });
+    await dialog(page).locator("summary").first().click();
+  }
   await shot(page, info.project.name, "preview");
-  await dialog(page).getByLabel("The outside account wins").check();
-  await expect(dialog(page).getByTestId("conflict")).toContainText("The server's copy loses.");
-  await dialog(page).getByLabel("Our server wins").check();
-  await expect(dialog(page).getByTestId("conflict")).toContainText("The outside copy loses. It said: Interview, 10:00");
+  await dialog(page).getByLabel("Keep Fastmail's").check();
+  await expect(dialog(page).getByTestId("conflict")).toContainText("The version on our server is replaced.");
+  await dialog(page).getByLabel("Keep our server's").check();
+  await expect(dialog(page).getByTestId("conflict")).toContainText("The Fastmail version is replaced. It said: Interview, 10:00.");
   await execute.click();
 
   await expect(dialog(page)).toBeHidden();
-  await expect(row.getByTestId("state-fastmail")).toHaveText("live");
-  await tab(page, "Traffic");
+  await expect(row.getByTestId("state-fastmail")).toHaveText("on");
+  await tab(page, "What happened");
   await expect(page.getByRole("row", { name: /First import/ }).first()).toBeVisible();
 });
 
-test("a plan that moved is shown again before it runs", async ({ page, request }) => {
+test("a preview that moved is shown again before it runs", async ({ page, request }) => {
   await request.post("/__stale");
-  await page.locator('tr[data-conn="fastmail"]').getByRole("button", { name: "Confirm" }).click();
-  await dialog(page).getByLabel("The outside account wins").check();
-  await dialog(page).getByRole("button", { name: "Execute" }).click();
-  await expect(dialog(page)).toContainText("The plan changed while you were reading");
-  await expect(dialog(page).getByRole("button", { name: "Execute" })).toBeDisabled(); // asks for the winner again
-  await dialog(page).getByLabel("Our server wins").check();
-  await dialog(page).getByRole("button", { name: "Execute" }).click();
-  await expect(page.getByTestId("state-fastmail")).toHaveText("live");
+  await page.locator('tr[data-conn="fastmail"]').getByRole("button", { name: "Check and switch on" }).click();
+  await dialog(page).getByLabel("Keep Fastmail's").check();
+  await dialog(page).getByRole("button", { name: "Do it" }).click();
+  await expect(dialog(page)).toContainText("Something changed while you were reading");
+  await expect(dialog(page).getByRole("button", { name: "Do it" })).toBeDisabled(); // asks for the winner again
+  await dialog(page).getByLabel("Keep our server's").check();
+  await dialog(page).getByRole("button", { name: "Do it" }).click();
+  await expect(page.getByTestId("state-fastmail")).toHaveText("on");
 });
 
 test("ticks: off and on, proposals marked, a cell without a pair", async ({ page }, info) => {
-  await tab(page, "What goes where");
+  await tab(page, "Which calendars");
   const net = page.getByRole("checkbox", { name: "networking with iCloud" });
   await expect(net).toBeChecked();
   await net.uncheck();
@@ -70,44 +76,45 @@ test("ticks: off and on, proposals marked, a cell without a pair", async ({ page
   await shot(page, info.project.name, "grid");
 });
 
-test("a declared pair is locked and explained; a held pair offers Review", async ({ page }) => {
-  await tab(page, "What goes where");
+test("a calendar set up for you is locked and explained; a paused one offers Look at it", async ({ page }) => {
+  await tab(page, "Which calendars");
   await expect(page.getByRole("checkbox", { name: "med with iCloud" })).toBeDisabled();
   await expect(page.getByRole("checkbox", { name: "med with iCloud" })).toBeChecked();
-  await expect(page.getByRole("img", { name: /declared: .*medical appointments/ })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Declared setups" })).toBeVisible();
+  await expect(page.getByRole("img", { name: /set up for you: .*medical appointments/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Set up for you" })).toBeVisible();
   await expect(page.locator("ul.why")).toContainText("medical appointments must always show on your phone");
 
   const order = page.locator('tr[data-cal="order"]');
-  await expect(order).toContainText("held: A run would remove 14 events");
-  await order.getByRole("button", { name: "Review" }).click();
-  await expect(dialog(page)).toContainText("-14");
-  await dialog(page).getByRole("button", { name: "Execute" }).click();
+  await expect(order).toContainText("paused: A run would remove 14 events");
+  await order.getByRole("button", { name: "Look at it" }).click();
+  await expect(dialog(page)).toContainText("14 removed");
+  await dialog(page).getByRole("button", { name: "Do it" }).click();
   await expect(dialog(page)).toBeHidden();
-  await expect(order).not.toContainText("held");
+  await expect(order).not.toContainText("paused");
 });
 
-test("Stop, Resume through a preview, and STOP ALL", async ({ page }) => {
+test("Stop, switch on again through a preview, and STOP EVERYTHING", async ({ page }) => {
   const icloud = page.locator('tr[data-conn="icloud"]');
-  await expect(page.getByText("a change already being sent completes")).toBeVisible();
+  await expect(page.getByText("Stop halts it at once; nothing is deleted.")).toBeVisible();
   await icloud.getByRole("button", { name: "Stop" }).click();
   await expect(icloud.getByTestId("state-icloud")).toHaveText("stopped");
-  await icloud.getByRole("button", { name: "Resume" }).click();
-  await expect(dialog(page)).toContainText("Nothing has been written yet");
-  await dialog(page).getByRole("button", { name: "Execute" }).click();
-  await expect(icloud.getByTestId("state-icloud")).toHaveText("live");
+  await icloud.getByRole("button", { name: "Check and switch on again" }).click();
+  await expect(dialog(page)).toContainText("Nothing has changed yet");
+  await dialog(page).getByRole("button", { name: "Do it" }).click();
+  await expect(icloud.getByTestId("state-icloud")).toHaveText("on");
 
-  await page.getByRole("button", { name: "STOP ALL" }).click();
+  await page.getByRole("button", { name: "STOP EVERYTHING" }).click();
   await expect(page.getByTestId("state-icloud")).toHaveText("stopped");
   await expect(page.getByTestId("state-fastmail")).toHaveText("stopped");
-  await expect(page.getByRole("button", { name: "STOP ALL" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "STOP EVERYTHING" })).toBeDisabled();
 });
 
-test("traffic: a row arrives by itself and a failing row updates in place", async ({ page, request }) => {
-  await tab(page, "Traffic");
-  await expect(page.locator(".pill")).toHaveText("live");
+test("what happened: a row arrives by itself and a failing row updates in place", async ({ page, request }, info) => {
+  await tab(page, "What happened");
+  await shot(page, info.project.name, "what-happened");
+  await expect(page.locator(".pill")).toHaveText("up to date");
   const fail = page.getByRole("row", { name: /Quarterly review/ });
-  await expect(fail).toContainText("FAIL");
+  await expect(fail).toContainText("failed");
   await expect(fail).toContainText("read-only");
   const before = await page.locator("table.traffic tbody tr").count();
 
@@ -116,7 +123,7 @@ test("traffic: a row arrives by itself and a failing row updates in place", asyn
   await expect(page.locator("table.traffic tbody tr")).toHaveCount(before + 1);
 
   await request.post("/__emit", { data: { update: true } });
-  await expect(fail).not.toContainText("FAIL");
+  await expect(fail).not.toContainText("failed");
   await expect(page.locator("table.traffic tbody tr")).toHaveCount(before + 1); // updated, not added
 });
 
@@ -128,11 +135,11 @@ test("a gone sign-in is shown, nothing is hidden, and signing in again clears it
   await expect(note).toBeVisible();
   await expect(note).toContainText("no longer accepts your sign-in");
   await expect(note).toContainText("Nothing is deleted");
-  // the connections and their pairs are still there
-  await expect(page.getByRole("tab", { name: "Connections" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "STOP ALL" })).toBeVisible();
+  // the accounts and their calendars are still there
+  await expect(page.getByRole("tab", { name: "Accounts" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "STOP EVERYTHING" })).toBeVisible();
   await shot(page, info.project.name, "signin");
   await note.getByRole("link", { name: "Sign in again" }).click();
-  await expect(page.getByRole("heading", { name: "Calendar sync" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your calendars, the same everywhere" })).toBeVisible();
   await expect(page.getByTestId("signin")).toHaveCount(0);
 });

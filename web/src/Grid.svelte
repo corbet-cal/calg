@@ -7,7 +7,7 @@
   const ours = $derived(me.calendars.filter((c) => c.side === "ours"));
   const groups = $derived([
     { title: "Your calendars", rows: ours.filter((c) => c.kind === "own") },
-    { title: "Shared calendars", rows: ours.filter((c) => c.kind === "shared") },
+    { title: "Calendars others share with you", rows: ours.filter((c) => c.kind === "shared") },
   ]);
   const byId = $derived(new Map(me.calendars.map((c) => [c.id, c])));
   const pairOf = (cal: Calendar, conn: string) => me.pairs.find((p) => p.ours === cal.id && p.connection === conn);
@@ -29,15 +29,15 @@
 </script>
 
 <p class="muted">
-  A tick means the calendar goes both ways between your server and that account. <span class="star">*</span> is a
-  proposal: it does nothing until you confirm the connection. A lock is a setup declared for you; it cannot be changed
+  A tick means this calendar is kept the same at that account, in both directions. <span class="star">*</span> means
+  suggested: nothing happens until you switch the account on. A lock means it was set up for you and cannot be changed
   here.
 </p>
 
 <table class="grid">
   <thead>
     <tr>
-      <th>Our calendar</th>
+      <th>Calendar on our server</th>
       {#each me.connections as c (c.id)}
         <th><span class="dot {c.state}" aria-hidden="true"></span> {providerName[c.provider] ?? c.provider}</th>
       {/each}
@@ -62,19 +62,19 @@
                   aria-label={label(cal, c.id)}
                   onchange={(e) => tick(cal, c.id, p, e.currentTarget.checked)}
                 />
-                {#if p?.origin === "proposed" && on}<span class="star" title="Proposed, not active yet">*</span>{/if}
+                {#if p?.origin === "proposed" && on}<span class="star" title="Suggested, not on yet">*</span>{/if}
               </label>
               {#if p?.origin === "declared"}
-                <svg class="lock" viewBox="0 0 12 12" role="img" aria-label="declared: {p.why ?? ''}">
+                <svg class="lock" viewBox="0 0 12 12" role="img" aria-label="set up for you: {p.why ?? ''}">
                   <title>{p.why}</title>
                   <rect x="2" y="5" width="8" height="6" rx="1" /><path d="M4 5V3.5a2 2 0 0 1 4 0V5" />
                 </svg>
               {/if}
-              {#if on && p?.theirs === null}<div class="muted small">new calendar</div>
+              {#if on && p?.theirs === null}<div class="muted small">will be created there</div>
               {:else if on && theirs && theirs.toLowerCase() !== cal.name}<div class="muted small">{theirs}</div>{/if}
               {#if p?.state === "held"}
-                <div class="warn small">held: {p.reason}</div>
-                <button class="small" onclick={() => preview.open(`/api/pairs/${p.id}/review`)}>Review</button>
+                <div class="warn small">paused: {p.reason}</div>
+                <button class="small" onclick={() => preview.open(`/api/pairs/${p.id}/review`)}>Look at it</button>
               {/if}
             </td>
           {/each}
@@ -85,7 +85,7 @@
 </table>
 
 {#if declared.length}
-  <h2>Declared setups</h2>
+  <h2>Set up for you</h2>
   <ul class="why">
     {#each declared as p (p.id)}
       <li><strong>{byId.get(p.ours)?.name} with {connName(p.connection)}</strong>: {p.why}</li>
