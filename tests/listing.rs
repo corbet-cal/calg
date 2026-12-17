@@ -539,7 +539,7 @@ async fn pairs_on_both_clashing_calendars_run_side_by_side() {
 
 // ---- the log line of a shared last segment -----------------------------------------------------------------
 
-const MARK: &str = "share a last path segment";
+const MARK: &str = "calendars share the last segment";
 
 #[test]
 fn the_note_names_every_address_of_a_clash_and_only_then() {
@@ -561,6 +561,30 @@ fn the_note_names_every_address_of_a_clash_and_only_then() {
     assert!(!note.contains("work") && !note.contains('\n'), "{note}");
     assert!(calg::vengine::shared_segment_note(&[cal(A_DEFAULT), cal(A_WORK)]).is_none());
     assert!(calg::vengine::shared_segment_note(&[]).is_none());
+    // the groups, per segment, in listing order
+    let groups = calg::vengine::shared_segments(&[
+        cal(A_DEFAULT),
+        cal("/dav/cal/bob@x.test/default/"),
+        cal(A_WORK),
+        cal("/dav/cal/bob@x.test/work/"),
+        cal("/dav/cal/alice@x.test/solo/"),
+    ]);
+    assert_eq!(
+        groups,
+        vec![
+            (
+                "default".to_owned(),
+                vec![
+                    A_DEFAULT.to_owned(),
+                    "/dav/cal/bob@x.test/default/".to_owned()
+                ]
+            ),
+            (
+                "work".to_owned(),
+                vec![A_WORK.to_owned(), "/dav/cal/bob@x.test/work/".to_owned()]
+            ),
+        ]
+    );
 }
 
 /// The child of the next test: it discovers and its stderr is what the parent reads. Not a test of its own.

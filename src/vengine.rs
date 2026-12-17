@@ -167,28 +167,38 @@ pub fn title(item: &Item) -> String {
         .unwrap_or_else(|| "(no title)".into())
 }
 
-/// The one line a listing logs when calendars share a last path segment (the library would name them the same, calg
-/// keeps them apart by their whole address): the full addresses of every such group, never a credential. `None`
-/// when no two calendars share one.
-pub fn shared_segment_note(cals: &[DiscCal]) -> Option<String> {
-    let last = |h: &str| norm_href(h).rsplit('/').next().unwrap_or("").to_owned();
-    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+/// The calendars of a listing that share a last path segment (the library would name them the same; calg keeps
+/// them apart by their whole address): per segment, the full addresses as listed, in listing order. Empty when no
+/// two calendars share one.
+pub fn shared_segments(cals: &[DiscCal]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for c in cals {
-        let seg = last(&c.href);
+        let seg = norm_href(&c.href)
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_owned();
         match groups.iter_mut().find(|(s, _)| *s == seg) {
-            Some((_, v)) => v.push(&c.href),
-            None => groups.push((seg, vec![&c.href])),
+            Some((_, v)) => v.push(c.href.clone()),
+            None => groups.push((seg, vec![c.href.clone()])),
         }
     }
-    let clashing: Vec<String> = groups
-        .iter()
-        .filter(|(_, v)| v.len() > 1)
-        .map(|(_, v)| v.join(" "))
-        .collect();
-    (!clashing.is_empty()).then(|| {
+    groups.retain(|(_, v)| v.len() > 1);
+    groups
+}
+
+/// The one line a listing logs for [`shared_segments`]: every clashing address, never a credential. `None` when
+/// nothing clashes.
+pub fn shared_segment_note(cals: &[DiscCal]) -> Option<String> {
+    let groups = shared_segments(cals);
+    (!groups.is_empty()).then(|| {
+        let parts: Vec<String> = groups
+            .iter()
+            .map(|(seg, v)| format!("{seg:?}: {}", v.join(", ")))
+            .collect();
         format!(
-            "calg: calendars share a last path segment and are kept apart by their whole address: {}",
-            clashing.join(" | ")
+            "listing: calendars share the last segment {}",
+            parts.join("; ")
         )
     })
 }
@@ -502,8 +512,9 @@ impl VEngine {
                 out.push(DiscCal { href: c.href, name });
             }
         }
+        // after the overlap dedupe: the first live listing shows the cause in the person's real home
         if let Some(note) = shared_segment_note(&out) {
-            eprintln!("{note}");
+            log::info!("{note}");
         }
         Ok(out)
     }
