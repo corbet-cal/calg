@@ -80,12 +80,12 @@ test("a calendar set up for you is locked and explained; a paused one offers Loo
   await tab(page, "Which calendars");
   await expect(page.getByRole("checkbox", { name: "med with iCloud" })).toBeDisabled();
   await expect(page.getByRole("checkbox", { name: "med with iCloud" })).toBeChecked();
-  await expect(page.getByRole("img", { name: /set up for you: .*medical appointments/ })).toBeVisible();
+  await expect(page.getByRole("img", { name: /set up for you: .*medical appointments/i })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Set up for you" })).toBeVisible();
-  await expect(page.locator("ul.why")).toContainText("medical appointments must always show on your phone");
+  await expect(page.locator("ul.why")).toContainText("Medical appointments must always show on your phone");
 
   const order = page.locator('tr[data-cal="order"]');
-  await expect(order).toContainText("paused: A run would remove 14 events");
+  await expect(order).toContainText("paused: This would remove 14 events on our server, more than your limit of 10");
   await order.getByRole("button", { name: "Look at it" }).click();
   await expect(dialog(page)).toContainText("14 removed");
   await dialog(page).getByRole("button", { name: "Do it" }).click();
@@ -115,6 +115,7 @@ test("what happened: a row arrives by itself and a failing row updates in place"
   await expect(page.locator(".pill")).toHaveText("up to date");
   const fail = page.getByRole("row", { name: /Quarterly review/ });
   await expect(fail).toContainText("failed");
+  await expect(page.getByRole("row", { name: /First import/ })).toContainText("iCloud → our server");
   await expect(fail).toContainText("read-only");
   const before = await page.locator("table.traffic tbody tr").count();
 
@@ -133,7 +134,7 @@ test("a gone sign-in is shown, nothing is hidden, and signing in again clears it
   await page.reload();
   const note = page.getByTestId("signin");
   await expect(note).toBeVisible();
-  await expect(note).toContainText("no longer accepts your sign-in");
+  await expect(note).toContainText("Your sign-in has run out");
   await expect(note).toContainText("Nothing is deleted");
   // the accounts and their calendars are still there
   await expect(page.getByRole("tab", { name: "Accounts" })).toBeVisible();

@@ -45,9 +45,9 @@ function seed() {
     pairs.push({ id: uid(), connection: c.id, ours: o.id, theirs, direction: "both", origin: "ticked", state: "live", ...p });
   for (const o of ours) {
     const t = mk("theirs", THEIRS_NAME[o.name] ?? o.name.replace(/\b\w/g, (m) => m.toUpperCase()), "external", icloud.id);
-    if (o.name === "med") pair(o, icloud, t.id, { origin: "declared", why: "Declared in your setup: medical appointments must always show on your phone." });
-    else if (o.name === "social") pair(o, icloud, t.id, { origin: "declared", state: "off", why: "Declared in your setup: social media events stay on our server and are never copied out." });
-    else if (o.name === "order") pair(o, icloud, t.id, { state: "held", reason: "A run would remove 14 events on our side (your limit is 10)." });
+    if (o.name === "med") pair(o, icloud, t.id, { origin: "declared", why: "Medical appointments must always show on your phone." });
+    else if (o.name === "social") pair(o, icloud, t.id, { origin: "declared", state: "off", why: "Social media events stay on our server and are never copied out." });
+    else if (o.name === "order") pair(o, icloud, t.id, { state: "held", reason: "This would remove 14 events on our server, more than your limit of 10, so it waits for you to look." });
     else pair(o, icloud, t.id, {});
   }
   const personal = mk("theirs", "Personal", "external", fastmail.id), work = mk("theirs", "Work", "external", fastmail.id);
@@ -59,7 +59,7 @@ function seed() {
   };
   row({ at: ago(600), op: "summary", direction: null, title: "First import", counts: { add: 412, change: 0, remove: 0 }, from: "icloud", to: "our server" });
   TITLES.forEach((t, i) => row({ at: ago(30 - i * 4), direction: i % 2 ? "in" : "out", op: i === 4 ? "change" : "add", title: t, from: i % 2 ? "Networking" : "networking", to: i % 2 ? "networking" : "Networking", uid: uid() }));
-  failId = row({ at: ago(9), direction: "out", op: "error", ok: false, title: "Quarterly review", from: "admin", to: "Admin", detail: "The outside account refused the change (403, the calendar is read-only).", uid: uid() }).id;
+  failId = row({ at: ago(9), direction: "out", op: "error", ok: false, title: "Quarterly review", from: "admin", to: "Admin", detail: "iCloud refused the change (403, the calendar is read-only).", uid: uid() }).id;
 }
 seed();
 
@@ -139,43 +139,43 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
   if (m === "POST" && (hit = p.match(/^\/api\/connections\/([^/]+)\/(confirm|resume|stop)$/))) {
     const c = connOf(hit[1]);
-    if (!c) return problem(404, "not-found", "No such connection");
+    if (!c) return problem(404, "not-found", "No such account");
     if (hit[2] === "stop") return Response.json(stop(c));
-    if (hit[2] === "confirm" && c.state !== "proposed") return problem(409, "wrong-state", "Not proposed", "Only a proposed connection can be confirmed.");
-    if (hit[2] === "resume" && c.state !== "stopped") return problem(409, "wrong-state", "Not stopped", "Only a stopped connection can be resumed.");
+    if (hit[2] === "confirm" && c.state !== "proposed") return problem(409, "wrong-state", "Not waiting", "This account is already switched on or stopped; it is not waiting for you.");
+    if (hit[2] === "resume" && c.state !== "stopped") return problem(409, "wrong-state", "Not stopped", "Only a stopped account can be switched on again.");
     return Response.json(makePreview(c, hit[2] as "confirm" | "resume"));
   }
   if (m === "POST" && (hit = p.match(/^\/api\/pairs\/([^/]+)\/review$/))) {
     const pr = pairs.find((x) => x.id === hit![1]);
-    if (!pr || pr.state !== "held") return problem(409, "wrong-state", "Not held");
+    if (!pr || pr.state !== "held") return problem(409, "wrong-state", "Not paused");
     return Response.json(makePreview(connOf(pr.connection)!, "review", pr));
   }
   if (m === "POST" && (hit = p.match(/^\/api\/previews\/([^/]+)\/execute$/))) {
     const pv = previews.get(hit[1]);
     if (!pv) return problem(404, "not-found", "No such preview");
     const body = await req.json().catch(() => ({}));
-    if (pv.first_run && !["ours", "theirs"].includes(body.winner)) return problem(400, "winner-required", "Choose the winner", "The first run needs a winner for conflicts.");
+    if (pv.first_run && !["ours", "theirs"].includes(body.winner)) return problem(400, "winner-required", "Choose the winner", "The first time needs a side to keep when the same event differs.");
     if (staleOnce) {
       staleOnce = false;
       previews.delete(pv.id);
       const fresh = makePreview(connOf(pv.connection)!, pv.intent);
       fresh.pairs[0].in.add += 1;
-      return problem(409, "preview-changed", "The plan changed", "Read the new preview.", { preview: fresh });
+      return problem(409, "preview-changed", "Something changed", "Please read the new preview.", { preview: fresh });
     }
     previews.delete(pv.id);
     return Response.json(execute(pv));
   }
   if (m === "POST" && p === "/api/pairs") {
     const b = await req.json(), c = connOf(b.connection), o = cals.find((x) => x.id === b.ours);
-    if (!c || !o) return problem(404, "not-found", "No such connection or calendar");
+    if (!c || !o) return problem(404, "not-found", "No such account or calendar");
     const np: Pair = { id: uid(), connection: c.id, ours: o.id, theirs: null, direction: "both", origin: "ticked", state: live(c) };
     pairs.push(np);
     return Response.json(np, { status: 201 });
   }
   if (m === "PUT" && (hit = p.match(/^\/api\/pairs\/([^/]+)$/))) {
     const pr = pairs.find((x) => x.id === hit![1]);
-    if (!pr) return problem(404, "not-found", "No such pair");
-    if (pr.origin === "declared") return problem(409, "declared-pair", "This pair is declared", pr.why ?? undefined);
+    if (!pr) return problem(404, "not-found", "No such calendar setup");
+    if (pr.origin === "declared") return problem(409, "declared-pair", "Set up for you", pr.why ?? undefined);
     const { enabled } = await req.json();
     pr.state = enabled ? live(connOf(pr.connection)!) : "off";
     pr.origin = "ticked";
@@ -183,7 +183,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
   // test helpers
   if (m === "POST" && p === "/__reset") return seed(), new Response(null, { status: 204 });
-  if (m === "POST" && p === "/__signin") return ((signinReason = "The identity provider no longer accepts your sign-in"), new Response(null, { status: 204 }));
+  if (m === "POST" && p === "/__signin") return ((signinReason = "Your sign-in has run out"), new Response(null, { status: 204 }));
   if (m === "POST" && p === "/__stale") return (staleOnce = true), new Response(null, { status: 204 });
   if (m === "POST" && p === "/__emit") {
     const b = await req.json().catch(() => ({}));
@@ -217,7 +217,7 @@ function execute(pv: Preview) {
     const pr = pairs.find((x) => x.id === pv.pairs[0].pair)!;
     pr.state = live(c);
     pr.reason = null;
-    emit({ connection: c.id, op: "state", direction: null, title: `${nameOf(pr.ours)} released from hold` });
+    emit({ connection: c.id, op: "state", direction: null, title: `${nameOf(pr.ours)} is no longer paused` });
     return c;
   }
   const tot = pv.pairs.reduce((n, x) => n + x.in.add + x.out.add, 0);
@@ -225,7 +225,7 @@ function execute(pv: Preview) {
   c.state = "live";
   c.state_at = c.last_run_at = now;
   c.state_by = "alice";
-  stateRow(c, `${c.provider} is live`);
+  stateRow(c, `${c.provider} is on`);
   if (pv.first_run) emit({ connection: c.id, op: "summary", direction: null, title: "First import", counts: { add: tot, change: 0, remove: 0 }, from: c.provider, to: "our server" });
   return c;
 }

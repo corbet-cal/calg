@@ -326,7 +326,7 @@ impl Gate for RunGate {
             return if same {
                 Decision::Execute
             } else {
-                Decision::Hold("the plan changed since the preview was made".into())
+                Decision::Hold("Something changed since you looked at the preview, so it waits for you to look again.".into())
             };
         }
         let removals = plan
@@ -340,7 +340,7 @@ impl Gate for RunGate {
         let (max, percent) = self.limit;
         if removals > max {
             return Decision::Hold(format!(
-                "this run would remove {removals} events from our calendar; the limit is {max}"
+                "This would remove {removals} events on our server, more than your limit of {max}, so it waits for you to look."
             ));
         }
         // the percent half applies to a calendar that is big enough for a percent to mean something
@@ -349,7 +349,7 @@ impl Gate for RunGate {
             && u64::from(removals) * 100 > size as u64 * u64::from(percent)
         {
             return Decision::Hold(format!(
-                "this run would remove {removals} of {size} events from our calendar; the limit is {percent} %"
+                "This would remove {removals} of {size} events on our server, more than your limit of {percent} %, so it waits for you to look."
             ));
         }
         Decision::Execute
@@ -471,9 +471,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
     async fn owned(&self, scope: Option<&PersonId>, conn: &ConnectionId) -> Out<ConnRow> {
         let c = self.inner.rec.connection(conn).await?;
         match scope {
-            Some(p) if *p != c.person => {
-                Err(Refusal::not_found(format!("connection {conn}")).into())
-            }
+            Some(p) if *p != c.person => Err(Refusal::not_found(format!("account {conn}")).into()),
             _ => Ok(c),
         }
     }
@@ -592,7 +590,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 "signin",
             )),
             Err(EndpointError::Other(e)) => {
-                Err(Refusal::unavailable(format!("the connection cannot be reached: {e}")).into())
+                Err(Refusal::unavailable(format!("the account cannot be reached: {e}")).into())
             }
         }
     }
@@ -643,7 +641,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .filter(|p| p.state == PairState::Proposed && p.direction == Direction::Both)
                 .collect(),
             (Intent::Confirm, _) => {
-                return Err(Refusal::conflict("only a proposed connection is confirmed").into());
+                return Err(Refusal::conflict(
+                    "This account is already switched on or stopped; it is not waiting for you.",
+                )
+                .into());
             }
             (Intent::Resume, ConnectionState::Stopped) => all
                 .into_iter()
@@ -669,25 +670,28 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     .collect();
                 if waiting.is_empty() {
                     return Err(Refusal::conflict(
-                        "nothing waits: the connection is live and no pair is held or stopped",
+                        "Nothing is waiting: this account is on and none of its calendars is paused or stopped.",
                     )
                     .into());
                 }
                 waiting
             }
             (Intent::Resume, ConnectionState::Proposed) => {
-                return Err(
-                    Refusal::conflict("a proposed connection is confirmed, not resumed").into(),
-                );
+                return Err(Refusal::conflict(
+                    "This account has not been switched on yet: press Check and switch on.",
+                )
+                .into());
             }
             (Intent::Review, _) => {
-                let id = only.ok_or_else(|| Refusal::invalid("a review names a pair"))?;
+                let id = only.ok_or_else(|| Refusal::invalid("Say which calendar to look at."))?;
                 let p = all
                     .into_iter()
                     .find(|p| p.id == *id)
-                    .ok_or_else(|| Refusal::not_found(format!("pair {id}")))?;
+                    .ok_or_else(|| Refusal::not_found(format!("calendar setup {id}")))?;
                 if p.state != PairState::Held {
-                    return Err(Refusal::conflict("only a held pair is reviewed").into());
+                    return Err(
+                        Refusal::conflict("Only a paused calendar can be looked at.").into(),
+                    );
                 }
                 vec![p]
             }
@@ -744,7 +748,9 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     Some(Block::Emptied(m)) | Some(Block::Gone(m)) | Some(Block::Failed(m)) => {
                         Some(m)
                     }
-                    Some(Block::BaseMissing) => Some("the status file is missing".into()),
+                    Some(Block::BaseMissing) => {
+                        Some("the record of what was already copied is missing".into())
+                    }
                     None => None,
                 });
             out.push(pair_preview(p, ops, held));
@@ -825,7 +831,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         }
         if prev.first_run && winner.is_none() {
             return Err(Refusal::invalid(
-                "this is the first run: name the side that wins a conflict (ours or theirs)",
+                "This is the first time: say which side is kept when the same event differs (ours or theirs).",
             )
             .into());
         }
@@ -850,7 +856,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         if !fits {
             self.inner.rec.preview_delete(preview).await?;
             return Err(Refusal::conflict(
-                "the connection is no longer in the state the preview was made for",
+                "This account has changed since the preview was made; please start again.",
             )
             .into());
         }
@@ -889,7 +895,9 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 )
                 .await?;
             let mut e = SvcError::named(
-                Refusal::conflict("the plan changed since the preview was made; read the new one"),
+                Refusal::conflict(
+                    "Something changed since the preview was made; please read the new one.",
+                ),
                 "preview-changed",
             );
             e.preview = Some(Box::new(Self::view(&np, &np_pairs)));
@@ -962,7 +970,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         *ctl.current.lock().expect("lock") = Some(flag.clone());
         let conn = self.inner.rec.connection(connection).await?;
         if conn.state != ConnectionState::Live {
-            return Err(Refusal::conflict("only a live connection runs").into());
+            return Err(Refusal::conflict("Only an account that is on is checked.").into());
         }
         let endpoints = match self.endpoints_of(&conn).await {
             Ok(e) => e,
@@ -1166,7 +1174,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                         NewAct::state(
                             conn.id,
                             Some(pair.id),
-                            format!("{} is held: {why}", pair.ours_name),
+                            format!("{} is paused: {why}", pair.ours_name),
                         ),
                     )
                     .await?;
@@ -1182,7 +1190,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                             NewAct::state(
                                 conn.id,
                                 Some(pair.id),
-                                format!("{} is held: {why}", pair.ours_name),
+                                format!("{} is paused: {why}", pair.ours_name),
                             ),
                         )
                         .await?;
@@ -1190,7 +1198,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 }
                 Block::BaseMissing => {
                     if still_live && current.state == PairState::Live {
-                        let why = "the file that remembers this pair is missing; resume shows what would happen";
+                        let why = "the record of what was already copied is missing; press Check and switch on again to see what would happen";
                         rec.set_pair_state(&pair.id, PairState::Stopped, Some(why))
                             .await?;
                         self.note(
@@ -1403,12 +1411,12 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         if let Some(s) = scope
             && *s != p.person
         {
-            return Err(Refusal::not_found(format!("pair {pair}")).into());
+            return Err(Refusal::not_found(format!("calendar setup {pair}")).into());
         }
         if p.origin == Origin::Declared {
             return Err(SvcError::named(
                 Refusal::not_allowed(
-                    "a declared pair is set by the declaration and cannot be changed here",
+                    "This calendar was set up for you and cannot be changed here.",
                 ),
                 "declared-pair",
             ));
@@ -1470,7 +1478,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .any(|p| p.ours == cal.id)
         {
             return Err(
-                Refusal::conflict("that calendar already has a pair with this connection").into(),
+                Refusal::conflict("That calendar is already set up with this account.").into(),
             );
         }
         // the calendar of theirs is the one of the same name that no pair holds

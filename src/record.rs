@@ -666,7 +666,7 @@ impl Record {
             .map_err(db_err)?;
         match row {
             Some(r) => conn_row(&r),
-            None => Err(Refusal::not_found(format!("connection {id}"))),
+            None => Err(Refusal::not_found(format!("account {id}"))),
         }
     }
 
@@ -731,7 +731,7 @@ impl Record {
         .await
         .map_err(|e| match e.code() {
             Some(c) if *c == SqlState::UNIQUE_VIOLATION => Refusal::conflict(format!(
-                "a connection for {} at that provider exists",
+                "{} is already set up as an account",
                 new.login
             )),
             _ => db_err(e),
@@ -804,7 +804,7 @@ impl Record {
             .map_err(db_err)?;
         match row {
             Some(r) => pair_row(&r),
-            None => Err(Refusal::not_found(format!("pair {id}"))),
+            None => Err(Refusal::not_found(format!("calendar setup {id}"))),
         }
     }
 
@@ -1223,7 +1223,7 @@ async fn insert_pair_tx(
     .await
     .map_err(|e| match e.code() {
         Some(c) if *c == SqlState::UNIQUE_VIOLATION => {
-            Refusal::conflict("a pair per calendar of theirs and ours")
+            Refusal::conflict("A calendar can be set up with another calendar only once.")
         }
         _ => db_err(e),
     })?;

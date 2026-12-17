@@ -350,7 +350,11 @@ async fn review<E: Engine, W: Wiring>(
     let p: PairId = id(&pid)?;
     let row = app.svc.record().pair(&p).await?;
     if row.person != s.person {
-        return Err(problem("not-found", Code::NotFound, "no such pair"));
+        return Err(problem(
+            "not-found",
+            Code::NotFound,
+            "no such calendar setup",
+        ));
     }
     let v = app
         .svc

@@ -190,7 +190,7 @@ impl Grants {
         self.unsaved.lock().expect("lock").remove(person);
         let Some(refresh) = &tokens.refresh else {
             return Err(
-                "the identity provider sent no refresh token: the sync cannot continue without you"
+                "Your sign-in could not be kept: nothing can be kept the same until you sign in again"
                     .into(),
             );
         };
@@ -224,7 +224,7 @@ impl Grants {
             Ok(Some(g)) if g.ok => None,
             Ok(Some(g)) => Some(
                 g.reason
-                    .unwrap_or_else(|| "the identity provider refused your sign-in".into()),
+                    .unwrap_or_else(|| "Your sign-in was refused".into()),
             ),
             Ok(None) => Some("your sign-in has not been kept yet".into()),
             // an unreadable record is not a reason to ask anybody to sign in
@@ -249,9 +249,10 @@ impl Grants {
             .map_err(unavailable)?
             .ok_or_else(|| BearerError::SignIn("your sign-in has not been kept yet".into()))?;
         if !row.ok {
-            return Err(BearerError::SignIn(row.reason.unwrap_or_else(|| {
-                "the identity provider refused your sign-in".into()
-            })));
+            return Err(BearerError::SignIn(
+                row.reason
+                    .unwrap_or_else(|| "Your sign-in was refused".into()),
+            ));
         }
         let aad = person.to_string();
         let sealer = self.sealer().map_err(BearerError::Unavailable)?;
@@ -305,7 +306,7 @@ impl Grants {
                                     // a sign-in replaced the row while we renewed: theirs is newer, ours is dropped
                                     self.invalidate(person);
                                     return Err(BearerError::Unavailable(
-                                        "the sign-in changed while it was renewed; the next run uses the new one".into(),
+                                        "the sign-in changed while it was renewed; the next check uses the new one".into(),
                                     ));
                                 }
                                 break;
@@ -325,7 +326,7 @@ impl Grants {
                 }
                 let Some(access) = t.access else {
                     return Err(BearerError::Unavailable(
-                        "the identity provider sent no access token".into(),
+                        "Your sign-in could not be renewed".into(),
                     ));
                 };
                 self.cache_token(person, &access, t.expires_in);

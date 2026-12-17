@@ -104,6 +104,16 @@ fn take_records(alias: &str) -> Vec<String> {
     mine
 }
 
+/// The library's "Collection <pair id> has been emptied on storage a|b." in words (storage a is our server).
+fn emptied_text(record: &str) -> String {
+    let side = if record.trim_end_matches('.').ends_with("storage a") {
+        "on our server"
+    } else {
+        "at the other account"
+    };
+    format!("This calendar has been emptied {side}, so it waits for you to look.")
+}
+
 // ---- our resolver (E2) ---------------------------------------------------------------------------
 
 /// Keeps one side's copy and writes it over the other, targeting the etag JUST read from the losing side
@@ -641,11 +651,13 @@ impl VEngine {
         let existed = path.exists();
         let status = if create {
             Some(Arc::new(StatusDatabase::open_or_create(&path).map_err(
-                |e| EngineError::other(format!("the status file: {e}")),
+                |e| EngineError::other(format!("the record of what was already copied: {e}")),
             )?))
         } else {
             StatusDatabase::open(&path)
-                .map_err(|e| EngineError::other(format!("the status file: {e}")))?
+                .map_err(|e| {
+                    EngineError::other(format!("the record of what was already copied: {e}"))
+                })?
                 .map(Arc::new)
         };
         // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
@@ -666,7 +678,7 @@ impl VEngine {
         let mut plan = PairPlan {
             pair: Some(pr.pair),
             base_missing: pr.expect_base && !existed,
-            blocked: emptied.map(|m| Block::Emptied(m.replace(&alias, "this calendar"))),
+            blocked: emptied.map(|m| Block::Emptied(emptied_text(&m))),
             ..PairPlan::default()
         };
         let mut lost = HashMap::new();
@@ -981,7 +993,9 @@ impl Engine for VEngine {
                 Err(e) => {
                     reports.push(report(
                         planned.plan,
-                        Outcome::Blocked(Block::Failed(format!("the status file: {e}"))),
+                        Outcome::Blocked(Block::Failed(format!(
+                            "the record of what was already copied: {e}"
+                        ))),
                     ));
                     continue;
                 }

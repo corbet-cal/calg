@@ -1053,7 +1053,7 @@ async fn the_sign_in_keeps_the_persons_own_sign_in_sealed_and_the_page_says_when
     assert!(
         shown["signin"]
             .as_str()
-            .is_some_and(|s| s.contains("no longer accepts your sign-in")),
+            .is_some_and(|s| s.contains("Your sign-in has run out")),
         "the page says why: {shown}"
     );
     // ... and a new sign-in clears it

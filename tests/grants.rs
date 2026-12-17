@@ -152,7 +152,7 @@ async fn a_refused_refresh_marks_the_person_once_and_a_new_sign_in_clears_it() {
     let e = w.grants.access(&w.alice).await.expect_err("refused");
     assert!(matches!(e, BearerError::SignIn(_)), "{e:?}");
     let why = w.grants.needs_signin(&w.alice).await.expect("marked");
-    assert!(why.contains("no longer accepts"), "{why}");
+    assert!(why.contains("has run out"), "{why}");
     assert_eq!(w.idp.refresh_counts(), (1, 1));
     for _ in 0..3 {
         assert!(matches!(
@@ -277,6 +277,9 @@ async fn a_provider_that_sends_no_refresh_token_keeps_nothing_new() {
         )
         .await
         .expect_err("no refresh token");
-    assert!(e.contains("no refresh token"), "{e}");
+    assert!(
+        e.contains("nothing can be kept the same until you sign in again"),
+        "{e}"
+    );
     assert!(w.grants.needs_signin(&w.alice).await.is_some());
 }

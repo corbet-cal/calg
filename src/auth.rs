@@ -1,5 +1,5 @@
 //! Sign-in (D2, S3): OIDC authorization code with PKCE, as a public client. There is no client secret and no
-//! password route. The person is the `preferred_username` of the identity provider (the LLDAP user name); the
+//! password route. The person is the `preferred_username` of the sign-in service (the LLDAP user name); the
 //! page's session is a random token in a cookie (HttpOnly, Secure, SameSite=Strict); the record keeps the
 //! session under the token's hash, so a restart of the service signs nobody out. Only a sign-in in progress
 //! (its PKCE verifier and nonce, ten minutes) lives in memory: a restart in the middle of one means signing in
@@ -179,7 +179,7 @@ impl Auth {
         })
     }
 
-    /// Signs a person in without the identity provider: for tests and for nothing else (no route calls it).
+    /// Signs a person in without the sign-in service: for tests and for nothing else (no route calls it).
     pub async fn login_as(&self, person: PersonId, name: &str) -> Result<String, String> {
         self.open_session(person, name).await
     }
@@ -206,17 +206,17 @@ impl Auth {
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .call()
-            .map_err(|e| format!("the identity provider: {e}"))?
+            .map_err(|e| format!("the sign-in service: {e}"))?
             .into_body()
             .read_to_string()
-            .map_err(|e| format!("the identity provider: {e}"))?;
+            .map_err(|e| format!("the sign-in service: {e}"))?;
         let v: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("the identity provider: {e}"))?;
+            serde_json::from_str(&body).map_err(|e| format!("the sign-in service: {e}"))?;
         let get = |k: &str| {
             v.get(k)
                 .and_then(|x| x.as_str())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("the identity provider does not name its {k}"))
+                .ok_or_else(|| format!("the sign-in service does not name its {k}"))
         };
         let p = Provider {
             authorization: get("authorization_endpoint")?,
@@ -289,21 +289,21 @@ impl Auth {
             ])
             .map_err(|e| match e {
                 ureq::Error::StatusCode(c) => {
-                    format!("the identity provider refused the code ({c})")
+                    format!("the sign-in service refused the code ({c})")
                 }
-                other => format!("the identity provider: {other}"),
+                other => format!("the sign-in service: {other}"),
             })?;
         let body = resp
             .into_body()
             .read_to_string()
-            .map_err(|e| format!("the identity provider: {e}"))?;
+            .map_err(|e| format!("the sign-in service: {e}"))?;
         let v: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("the identity provider: {e}"))?;
+            serde_json::from_str(&body).map_err(|e| format!("the sign-in service: {e}"))?;
         let tokens = tokens_of(&v);
         let token = v
             .get("id_token")
             .and_then(|t| t.as_str())
-            .ok_or("the identity provider sent no id_token")?;
+            .ok_or("the sign-in service sent no id_token")?;
         let claims = self.verified(&p, token)?;
         let text = |k: &str| claims.get(k).and_then(|x| x.as_str()).unwrap_or("");
         if text("iss").trim_end_matches('/') != oidc.issuer.trim_end_matches('/') {
@@ -361,12 +361,12 @@ impl Auth {
                 ("refresh_token", refresh_token),
                 ("client_id", &oidc.client_id),
             ])
-            .map_err(|e| RefreshError::Unavailable(format!("the identity provider: {e}")))?;
+            .map_err(|e| RefreshError::Unavailable(format!("the sign-in service: {e}")))?;
         let status = resp.status().as_u16();
         let body = resp
             .body_mut()
             .read_to_string()
-            .map_err(|e| RefreshError::Unavailable(format!("the identity provider: {e}")))?;
+            .map_err(|e| RefreshError::Unavailable(format!("the sign-in service: {e}")))?;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
         if status == 200 {
             let t = tokens_of(&v);
@@ -374,7 +374,7 @@ impl Auth {
                 Ok(t)
             } else {
                 Err(RefreshError::Unavailable(
-                    "the identity provider sent no access token".into(),
+                    "the sign-in service sent no access token".into(),
                 ))
             };
         }
@@ -384,12 +384,10 @@ impl Auth {
         if (status == 400 && error == "invalid_grant")
             || (status == 403 && error == "access_denied")
         {
-            Err(RefreshError::Rejected(
-                "the identity provider no longer accepts your sign-in".into(),
-            ))
+            Err(RefreshError::Rejected("Your sign-in has run out".into()))
         } else {
             Err(RefreshError::Unavailable(format!(
-                "the identity provider answered {status}{}",
+                "the sign-in service answered {status}{}",
                 if error.is_empty() {
                     String::new()
                 } else {
@@ -422,15 +420,15 @@ impl Auth {
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .call()
-            .map_err(|e| format!("the identity provider's keys: {e}"))?
+            .map_err(|e| format!("the sign-in service's keys: {e}"))?
             .into_body()
             .read_to_string()
-            .map_err(|e| format!("the identity provider's keys: {e}"))?;
-        let doc: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| format!("the identity provider's keys: {e}"))?;
+            .map_err(|e| format!("the sign-in service's keys: {e}"))?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("the sign-in service's keys: {e}"))?;
         let keys = jwt::parse_jwks(&doc);
         if keys.is_empty() {
-            return Err("the identity provider publishes no usable signing key".into());
+            return Err("the sign-in service publishes no usable signing key".into());
         }
         let got = (keys, Instant::now());
         *self.keys.lock().expect("lock") = Some(got.clone());
