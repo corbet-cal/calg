@@ -23,7 +23,12 @@ use vstorage::{
     DiscoveryMode,
     base::{Item, Storage},
     caldav::CalDavStorage,
-    libdav::dav::WebDavClient,
+    libdav::{
+        CalDavClient,
+        caldav::{FindCalendarHomeSet, FindCalendars, service_for_url},
+        dav::WebDavClient,
+        names,
+    },
     property::Property,
     sync::{
         Side, TwoWaySync,
@@ -246,13 +251,40 @@ pub struct VEngine {
     status_dir: PathBuf,
 }
 
+/// One server of a run: its storage, the places its calendars are listed from, and how it is reached.
+struct Side1 {
+    /// With the mail rule around every read and write of an item (E8).
+    store: Arc<dyn Storage>,
+    /// The storage as the library built it: a pair wraps it again with its own one-calendar discovery.
+    raw: Arc<dyn Storage>,
+    /// Where its calendars are listed from.
+    whence: Whence,
+}
+
+/// Where the calendars of one server are listed from: the base address of its client and the calendar homes (the
+/// home itself for our server; the home set of the principal for a provider).
+#[derive(Clone)]
+struct Whence {
+    access: Access,
+    base: http::Uri,
+    homes: Vec<http::Uri>,
+}
+
 struct Sides {
     a: Arc<dyn Storage>,
     b: Arc<dyn Storage>,
+    raw_a: Arc<dyn Storage>,
+    raw_b: Arc<dyn Storage>,
+    whence_a: Whence,
+    whence_b: Whence,
+    stop: Arc<AtomicBool>,
     tap: Arc<Tap>,
 }
 
 struct Planned1 {
+    /// The storages of this pair: each knows only the pair's own calendar when the library asks it to discover.
+    a: Arc<dyn Storage>,
+    b: Arc<dyn Storage>,
     plan: PairPlan,
     batch: Option<OperationBatch>,
     lost: HashMap<String, String>,
@@ -273,11 +305,53 @@ impl VEngine {
         self.status_dir.join(format!("{pair}.status"))
     }
 
+    /// Where the calendars of a server are listed from, by one discovery mode: the home itself, or the calendar
+    /// home set of the person's principal under the context path. The request goes through the guarded client.
+    /// Returns the base address the storage is built on and the homes.
+    async fn find_homes(
+        access: &Access,
+        url: &http::Uri,
+        mode: DiscoveryMode,
+        stop: Arc<AtomicBool>,
+        tap: &Arc<Tap>,
+    ) -> Result<(http::Uri, Vec<http::Uri>), EngineError> {
+        if mode != DiscoveryMode::Context {
+            return Ok((url.clone(), vec![url.clone()]));
+        }
+        let mut web = WebDavClient::new(url.clone(), dav::guarded(access, stop, tap.clone()));
+        let service = service_for_url(url).map_err(|e| err("connecting", &e, tap))?;
+        let host = url
+            .host()
+            .ok_or_else(|| EngineError::other("connecting: the address has no host"))?
+            .to_owned();
+        let port = url.port_u16().unwrap_or(service.default_port());
+        web.base_url = web
+            .find_context_path(service, &host, port)
+            .await
+            .map_err(|e| err("connecting", &e, tap))?
+            .ok_or_else(|| {
+                EngineError::other("connecting: no usable address found for the service")
+            })?;
+        let base = web.base_url.clone();
+        let caldav = CalDavClient::new(web);
+        let principal = caldav
+            .find_current_user_principal()
+            .await
+            .map_err(|e| err("connecting", &e, tap))?
+            .ok_or_else(|| EngineError::other("connecting: no user principal found"))?;
+        let homes = caldav
+            .request(FindCalendarHomeSet::new(principal.path()))
+            .await
+            .map_err(|e| err("connecting", &e, tap))?
+            .home_sets;
+        Ok((base, homes))
+    }
+
     async fn storage(
         access: &Access,
         stop: Arc<AtomicBool>,
         tap: Arc<Tap>,
-    ) -> Result<Arc<dyn Storage>, EngineError> {
+    ) -> Result<Side1, EngineError> {
         let url: http::Uri = access
             .url
             .parse()
@@ -289,20 +363,14 @@ impl VEngine {
             Start::Context => &[DiscoveryMode::Context, DiscoveryMode::Collections],
         };
         let mut first = None;
-        let mut built = None;
+        let mut found = None;
         for mode in modes {
-            let client = dav::guarded(access, stop.clone(), tap.clone());
-            match CalDavStorage::builder(WebDavClient::new(url.clone(), client))
-                .with_discovery(*mode)
-                .build()
-                .await
-            {
-                Ok(s) => {
-                    built = Some(s);
+            match Self::find_homes(access, &url, *mode, stop.clone(), &tap).await {
+                Ok(h) => {
+                    found = Some(h);
                     break;
                 }
                 Err(e) => {
-                    let e = err("connecting", &e, &tap);
                     // a refused login is the same in every mode
                     if e.fault.refused() {
                         return Err(e);
@@ -311,20 +379,41 @@ impl VEngine {
                 }
             }
         }
-        let Some(s) = built else {
+        let Some((base, homes)) = found else {
             return Err(first.unwrap_or_else(|| {
                 EngineError::other("connecting: no way to discover calendars")
             }));
         };
+        // The library only lists the collections of the storage's own homes and names each by the last segment of
+        // its address: two calendars of two accounts (a shared calendar) can have the same one. So it is not
+        // asked to discover: calg lists the homes itself (`listing`), keyed by the full address, and the
+        // library gets the home that is already known (`Collections`: no request).
+        let raw = CalDavStorage::builder(WebDavClient::new(
+            base.clone(),
+            dav::guarded(access, stop, tap.clone()),
+        ))
+        .with_discovery(DiscoveryMode::Collections)
+        .build()
+        .await
+        .map_err(|e| err("connecting", &e, &tap))?;
+        let raw: Arc<dyn Storage> = Arc::new(raw);
         // the mail rule: every read and write of an item passes the wrapper (E8)
-        Ok(Mailsafe::wrap(Arc::new(s)))
+        Ok(Side1 {
+            store: Mailsafe::wrap(raw.clone()),
+            raw,
+            whence: Whence {
+                access: access.clone(),
+                base,
+                homes,
+            },
+        })
     }
 
     async fn sides(&self, ep: &Endpoints, stop: Arc<AtomicBool>) -> Result<Sides, EngineError> {
         let tap = Arc::new(Tap::default());
         let (a, b) = tokio::join!(
             Self::storage(&ep.ours, stop.clone(), tap.clone()),
-            Self::storage(&ep.theirs, stop, tap.clone())
+            Self::storage(&ep.theirs, stop.clone(), tap.clone())
         );
         let a = a.map_err(|e| EngineError {
             message: format!("our server: {}", e.message),
@@ -334,35 +423,73 @@ impl VEngine {
             message: format!("the provider: {}", e.message),
             ..e
         })?;
-        Ok(Sides { a, b, tap })
+        Ok(Sides {
+            a: a.store,
+            b: b.store,
+            raw_a: a.raw,
+            raw_b: b.raw,
+            whence_a: a.whence,
+            whence_b: b.whence,
+            stop,
+            tap,
+        })
     }
 
-    /// The listing of a side: (href, name).
-    async fn listing(s: &Arc<dyn Storage>, tap: &Tap) -> Result<Vec<DiscCal>, EngineError> {
-        let d = s
-            .discover_collections()
-            .await
-            .map_err(|e| err("listing calendars", &e, tap))?;
-        Ok(d.collections()
-            .iter()
-            .map(|c| DiscCal {
-                href: c.href().to_string(),
-                name: c
-                    .properties()
+    /// The listing of a side: (href, name). One PROPFIND (Depth 1) per home, as the library does it, but the
+    /// calendars are told apart by their whole address: two with the same last segment under different parents
+    /// are two calendars.
+    async fn listing(
+        whence: &Whence,
+        stop: &Arc<AtomicBool>,
+        tap: &Arc<Tap>,
+    ) -> Result<Vec<DiscCal>, EngineError> {
+        let caldav = CalDavClient::new(WebDavClient::new(
+            whence.base.clone(),
+            dav::guarded(&whence.access, stop.clone(), tap.clone()),
+        ));
+        let mut out: Vec<DiscCal> = Vec::new();
+        for home in &whence.homes {
+            let found = caldav
+                .request(FindCalendars::new(home.path()))
+                .await
+                .map_err(|e| err("listing calendars", &e, tap))?
+                .calendars;
+            for c in found {
+                // the same calendar named twice (two homes that overlap) is one
+                if out.iter().any(|o| norm_href(&o.href) == norm_href(&c.href)) {
+                    continue;
+                }
+                let name = c
+                    .properties
                     .iter()
-                    .find(|p| p.property == Property::DisplayName)
-                    .map(|p| p.value.clone())
+                    .find(|(n, _)| **n == names::DISPLAY_NAME)
+                    .and_then(|(_, v)| v.clone())
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| {
-                        c.href()
+                        c.href
                             .trim_end_matches('/')
                             .rsplit('/')
                             .next()
                             .unwrap_or("")
                             .to_owned()
-                    }),
-            })
-            .collect())
+                    });
+                out.push(DiscCal { href: c.href, name });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Both sides' listings.
+    async fn listings(
+        sides: &Sides,
+    ) -> (
+        Result<Vec<DiscCal>, EngineError>,
+        Result<Vec<DiscCal>, EngineError>,
+    ) {
+        tokio::join!(
+            Self::listing(&sides.whence_a, &sides.stop, &sides.tap),
+            Self::listing(&sides.whence_b, &sides.stop, &sides.tap)
+        )
     }
 
     /// Leaves out the collections that cannot hold events (S5): one PROPFIND of `supported-calendar-component-set`
@@ -434,7 +561,8 @@ impl VEngine {
 
     /// The pair's StoragePair: one mapping, explicit hrefs, the fixed settings (S5).
     fn storage_pair(
-        sides: &Sides,
+        a: Arc<dyn Storage>,
+        b: Arc<dyn Storage>,
         pair: &PairRun,
         ours_href: &str,
         theirs_href: &str,
@@ -451,7 +579,7 @@ impl VEngine {
         )
         .on_empty(OnEmpty::Skip)
         .on_delete(OnDelete::Skip);
-        StoragePair::new(sides.a.clone(), sides.b.clone())
+        StoragePair::new(a, b)
             .with_mode(Arc::new(TwoWaySync))
             .on_empty(OnEmpty::Skip)
             .on_delete(OnDelete::Skip)
@@ -480,7 +608,10 @@ impl VEngine {
                 .map_err(|e| EngineError::other(format!("the status file: {e}")))?
                 .map(Arc::new)
         };
-        let pair = Self::storage_pair(sides, pr, ours_href, theirs_href);
+        // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
+        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href);
+        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href);
+        let pair = Self::storage_pair(a.clone(), b.clone(), pr, ours_href, theirs_href);
         let mut stream = Plan::new(pair.clone(), status.clone())
             .await
             .map_err(|e| err("planning", &e, &sides.tap))?;
@@ -519,6 +650,8 @@ impl VEngine {
             plan.our_items = sides.a.list_items(ours_href).await.ok().map(|v| v.len());
         }
         Ok(Planned1 {
+            a,
+            b,
             plan,
             batch: kept,
             lost,
@@ -601,10 +734,7 @@ impl VEngine {
 impl Engine for VEngine {
     async fn discover(&self, ep: &Endpoints) -> Result<Discovered, EngineError> {
         let sides = self.sides(ep, Arc::new(AtomicBool::new(false))).await?;
-        let (ours, theirs) = tokio::join!(
-            Self::listing(&sides.a, &sides.tap),
-            Self::listing(&sides.b, &sides.tap)
-        );
+        let (ours, theirs) = Self::listings(&sides).await;
         // only collections that hold events count: no reminders, no notes (S5)
         let (ours, theirs) = tokio::join!(
             Self::events_only(&ep.ours, &sides.tap, ours?),
@@ -620,10 +750,7 @@ impl Engine for VEngine {
         let sides = self
             .sides(&run.endpoints, Arc::new(AtomicBool::new(false)))
             .await?;
-        let (ours, theirs) = tokio::join!(
-            Self::listing(&sides.a, &sides.tap),
-            Self::listing(&sides.b, &sides.tap)
-        );
+        let (ours, theirs) = Self::listings(&sides).await;
         let (ours, theirs) = (ours?, theirs?);
         let mut plans = Vec::new();
         for pr in &run.pairs {
@@ -688,10 +815,7 @@ impl Engine for VEngine {
     async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
         let stop = gate.stop_flag();
         let sides = self.sides(&run.endpoints, stop.clone()).await?;
-        let (ours, theirs) = tokio::join!(
-            Self::listing(&sides.a, &sides.tap),
-            Self::listing(&sides.b, &sides.tap)
-        );
+        let (ours, theirs) = Self::listings(&sides).await;
         let (mut ours, theirs) = (ours?, theirs?);
         let mut reports = Vec::new();
         for pr in &run.pairs {
@@ -732,7 +856,7 @@ impl Engine for VEngine {
                             .await;
                         // the server spells the address its own way (a `@` in an account name is `%40`
                         // or not): use its spelling, read back
-                        let after = Self::listing(&sides.a, &sides.tap)
+                        let after = Self::listing(&sides.whence_a, &sides.stop, &sides.tap)
                             .await
                             .unwrap_or_default();
                         let spelled = after
@@ -793,7 +917,7 @@ impl Engine for VEngine {
             };
             resolve_batch(&mut batch, &KeepSide(run.winner));
             let status = planned.status.clone().expect("created when executing");
-            let executor = Executor::new(sides.a.clone(), sides.b.clone(), status);
+            let executor = Executor::new(planned.a.clone(), planned.b.clone(), status);
             let result = executor.execute_batch(batch).await;
             let mut errors: HashMap<String, String> = HashMap::new();
             let mut pair_level: Option<String> = None;

@@ -1,0 +1,538 @@
+//! Listing and running pairs against a server that holds two calendars with the same LAST path segment (the
+//! calendars of two accounts under one home: a calendar shared from a second account). The library names a
+//! collection by the last segment of its address and refuses two that clash (`DuplicateIds`); calg keys calendars
+//! by their whole address, so discovery must list both and a pair on one of them must run without touching the
+//! other. A small in-memory CalDAV server stands in for the home; it needs no database and no network.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use calg::engine::{
+    Access, Decision, Endpoints, Engine, Gate, Outcome, PairPlan, PairRun, Run, Secret, Start,
+    Winner,
+};
+use calg::vengine::{VEngine, norm_href};
+use call::id::{ConnectionId, PairId};
+use call::slots::g::{Flow, Op};
+
+// ---- the fake server ------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Cal {
+    name: String,
+    /// file name (`x.ics`) to (etag, text)
+    items: BTreeMap<String, (String, String)>,
+}
+
+#[derive(Default)]
+struct Store {
+    /// the address of a calendar as the server lists it (with its own spelling of the escapes) to the calendar
+    cals: Vec<(String, Cal)>,
+    etags: u64,
+    /// every request: "METHOD path"
+    log: Vec<String>,
+    /// a server without the well-known address (404), such as one whose address is its home
+    no_wellknown: bool,
+}
+
+struct Fake {
+    base: String,
+    state: Arc<Mutex<Store>>,
+}
+
+impl Fake {
+    /// Requests whose path lies under `cal` (a calendar's address).
+    fn touched(&self, cal: &str) -> Vec<String> {
+        let want = norm_href(cal);
+        self.state
+            .lock()
+            .expect("lock")
+            .log
+            .iter()
+            .filter(|l| {
+                let p = norm_href(l.split_once(' ').map_or("", |(_, p)| p));
+                p == want || p.starts_with(&format!("{want}/"))
+            })
+            .cloned()
+            .collect()
+    }
+    fn events(&self, cal: &str) -> Vec<String> {
+        let want = norm_href(cal);
+        let st = self.state.lock().expect("lock");
+        st.cals
+            .iter()
+            .find(|(h, _)| norm_href(h) == want)
+            .map(|(_, c)| c.items.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+    fn put(&self, cal: &str, file: &str, text: &str) {
+        let want = norm_href(cal);
+        let mut st = self.state.lock().expect("lock");
+        st.etags += 1;
+        let etag = format!("\"e{}\"", st.etags);
+        let c = &mut st
+            .cals
+            .iter_mut()
+            .find(|(h, _)| norm_href(h) == want)
+            .expect("the calendar")
+            .1;
+        c.items.insert(file.to_owned(), (etag, text.to_owned()));
+    }
+    fn clear_log(&self) {
+        self.state.lock().expect("lock").log.clear();
+    }
+    fn access(&self, start: Start, path: &str) -> Access {
+        Access {
+            url: format!("{}{path}", self.base),
+            start,
+            user: "u".into(),
+            secret: Secret::new("p"),
+            bearer: None,
+        }
+    }
+}
+
+fn multistatus(responses: &str) -> Response {
+    (
+        StatusCode::MULTI_STATUS,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">{responses}</D:multistatus>"
+        ),
+    )
+        .into_response()
+}
+
+/// The `<D:href>` values of a request body.
+fn hrefs(body: &str) -> Vec<String> {
+    body.split("<D:href>")
+        .skip(1)
+        .filter_map(|r| r.split_once("</D:href>").map(|(h, _)| h.to_owned()))
+        .collect()
+}
+
+const HOME: &str = "/dav/cal/";
+const PRINCIPAL: &str = "/principals/u/";
+
+async fn handle(
+    State(state): State<Arc<Mutex<Store>>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path().to_owned();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let mut st = state.lock().expect("lock");
+    st.log.push(format!("{method} {path}"));
+    let norm = norm_href(&path);
+    let depth = headers
+        .get("depth")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("0")
+        .to_owned();
+    if method == Method::OPTIONS {
+        return ([("DAV", "1, 2, calendar-access")], "").into_response();
+    }
+    // the provider's way in: the well-known address, the principal and its home set
+    if method == Method::GET && path == "/.well-known/caldav" {
+        if st.no_wellknown {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return (
+            StatusCode::MOVED_PERMANENTLY,
+            [(header::LOCATION, "/dav/")],
+            "",
+        )
+            .into_response();
+    }
+    if method.as_str() == "PROPFIND" && body.contains("current-user-principal") {
+        return multistatus(&format!(
+            "<D:response><D:href>{path}</D:href><D:propstat><D:prop><D:current-user-principal><D:href>{PRINCIPAL}</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        ));
+    }
+    if method.as_str() == "PROPFIND" && body.contains("calendar-home-set") {
+        return multistatus(&format!(
+            "<D:response><D:href>{path}</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>{HOME}</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        ));
+    }
+    // the home: its calendars
+    if method.as_str() == "PROPFIND" && norm == norm_href(HOME) {
+        let mut r = String::new();
+        for (href, cal) in &st.cals {
+            r.push_str(&format!(
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:getetag>\"c\"</D:getetag><D:displayname>{}</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                cal.name
+            ));
+        }
+        return multistatus(&r);
+    }
+    // a calendar or an item of it
+    let found = st.cals.iter().position(|(h, _)| {
+        let h = norm_href(h);
+        norm == h || norm.starts_with(&format!("{h}/"))
+    });
+    let Some(i) = found else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cal_href = st.cals[i].0.clone();
+    let file = norm
+        .strip_prefix(&norm_href(&cal_href))
+        .map(|f| f.trim_start_matches('/').to_owned())
+        .unwrap_or_default();
+    match method.as_str() {
+        "PROPFIND" if file.is_empty() && depth == "0" => multistatus(&format!(
+            "<D:response><D:href>{cal_href}</D:href><D:propstat><D:prop><C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        )),
+        "PROPFIND" if file.is_empty() => {
+            let mut r = String::new();
+            for (name, (etag, _)) in &st.cals[i].1.items {
+                r.push_str(&format!(
+                    "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                ));
+            }
+            multistatus(&r)
+        }
+        "REPORT" => {
+            let mut r = String::new();
+            for h in hrefs(&body) {
+                let name = norm_href(&h)
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                match st.cals[i].1.items.get(&name) {
+                    Some((etag, text)) => r.push_str(&format!(
+                        "<D:response><D:href>{h}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><C:calendar-data>{}</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                        text.replace('&', "&amp;")
+                    )),
+                    None => r.push_str(&format!(
+                        "<D:response><D:href>{h}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
+                    )),
+                }
+            }
+            multistatus(&r)
+        }
+        "PUT" => {
+            st.etags += 1;
+            let etag = format!("\"e{}\"", st.etags);
+            let created = !st.cals[i].1.items.contains_key(&file);
+            st.cals[i].1.items.insert(
+                file,
+                (
+                    etag.clone(),
+                    body.replace("\r\n", "\n").replace('\n', "\r\n"),
+                ),
+            );
+            (
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::NO_CONTENT
+                },
+                [(header::ETAG, etag)],
+                "",
+            )
+                .into_response()
+        }
+        "DELETE" => {
+            st.cals[i].1.items.remove(&file);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// A server whose home `/dav/cal/` holds the given calendars (address, display name).
+async fn serve(cals: &[(&str, &str)]) -> Fake {
+    let state = Arc::new(Mutex::new(Store {
+        cals: cals
+            .iter()
+            .map(|(h, n)| {
+                (
+                    (*h).to_owned(),
+                    Cal {
+                        name: (*n).to_owned(),
+                        ..Cal::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Store::default()
+    }));
+    let app = Router::new()
+        .route("/", any(handle))
+        .route("/{*p}", any(handle))
+        .with_state(state.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", l.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(l, app).await });
+    Fake { base, state }
+}
+
+// ---- the engine around it -------------------------------------------------------------------------------
+
+struct Open(Arc<AtomicBool>);
+impl Gate for Open {
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
+    fn decide(&self, _: &PairPlan) -> Decision {
+        Decision::Execute
+    }
+}
+
+fn ics(uid: &str, summary: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//calg listing test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261214T120000Z\r\nDTSTART:20270105T090000Z\r\nDTEND:20270105T100000Z\r\nSUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// Two accounts' calendars under one home, three in all, two of them named `default`.
+const A_DEFAULT: &str = "/dav/cal/alice%40x.test/default/";
+const B_DEFAULT: &str = "/dav/cal/bob%40x.test/default/";
+const A_WORK: &str = "/dav/cal/alice%40x.test/work/";
+
+async fn ours() -> Fake {
+    serve(&[
+        (A_DEFAULT, "Alice"),
+        (B_DEFAULT, "Bob (shared)"),
+        (A_WORK, "Work"),
+    ])
+    .await
+}
+
+fn norm(h: &str) -> String {
+    norm_href(h)
+}
+
+#[tokio::test]
+async fn two_calendars_with_one_last_segment_are_both_listed_with_their_names() {
+    let (ours, theirs) = (ours().await, serve(&[("/dav/cal/t1/", "")]).await);
+    let dir = tempfile::tempdir().expect("status dir");
+    let found = VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Home, HOME),
+        })
+        .await
+        .expect("discovery does not fail on a shared last segment");
+    let mut got: Vec<_> = found
+        .ours
+        .iter()
+        .map(|c| (norm(&c.href), c.name.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (norm(A_DEFAULT), "Alice".to_owned()),
+            (norm(A_WORK), "Work".to_owned()),
+            (norm(B_DEFAULT), "Bob (shared)".to_owned()),
+        ]
+    );
+    // a calendar without a display name is named by its last segment, as before
+    assert_eq!(found.theirs.len(), 1);
+    assert_eq!(found.theirs[0].name, "t1");
+}
+
+#[tokio::test]
+async fn a_provider_is_listed_through_its_principal_and_home_set() {
+    // the way a provider is reached: the well-known address, the principal, its calendar home set, the calendars
+    let (ours, theirs) = (ours().await, ours().await);
+    let dir = tempfile::tempdir().expect("status dir");
+    let found = VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Context, "/"),
+        })
+        .await
+        .expect("discovery through the principal");
+    assert_eq!(found.theirs.len(), 3, "{:?}", found.theirs);
+    let log = theirs.state.lock().expect("lock").log.clone();
+    assert!(
+        log.iter().any(|l| l == "GET /.well-known/caldav"),
+        "the context path was asked for: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_a_well_known_address_is_listed_from_the_address_itself() {
+    // `Start::Context` falls back to the collections under the address when the context way finds nothing
+    let (ours, theirs) = (ours().await, serve(&[("/dav/cal/t1/", "T1")]).await);
+    theirs.state.lock().expect("lock").no_wellknown = true;
+    let dir = tempfile::tempdir().expect("status dir");
+    let found = VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Context, HOME),
+        })
+        .await
+        .expect("discovery");
+    assert_eq!(found.theirs.len(), 1, "{:?}", found.theirs);
+}
+
+fn pair_run(
+    ours_href: &str,
+    theirs_href: &str,
+    ep: Endpoints,
+    expect_base: bool,
+    pair: PairId,
+) -> Run {
+    Run {
+        connection: ConnectionId::mint().expect("id"),
+        endpoints: ep,
+        pairs: vec![PairRun {
+            pair,
+            ours_href: ours_href.to_owned(),
+            ours_name: "x".into(),
+            theirs_href: theirs_href.to_owned(),
+            expect_base,
+        }],
+        winner: Winner::Ours,
+    }
+}
+
+#[tokio::test]
+async fn a_pair_on_one_of_two_clashing_calendars_plans_and_runs_without_touching_the_other() {
+    let ours = ours().await;
+    let theirs = serve(&[("/dav/cal/t1/", "T1"), ("/dav/cal/t2/", "T2")]).await;
+    theirs.put("/dav/cal/t1/", "e1.ics", &ics("e1", "From T1"));
+    theirs.put("/dav/cal/t1/", "e2.ics", &ics("e2", "Also T1"));
+    theirs.put("/dav/cal/t2/", "f1.ics", &ics("f1", "From T2"));
+    // Bob's calendar already holds an event; the pair on Alice's calendar must leave it alone
+    ours.put(B_DEFAULT, "b1.ics", &ics("b1", "Bob only"));
+    let ep = Endpoints {
+        ours: ours.access(Start::Home, HOME),
+        theirs: theirs.access(Start::Home, HOME),
+    };
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let pair = PairId::mint().expect("id");
+    let mut run = pair_run(A_DEFAULT, "/dav/cal/t1/", ep, false, pair);
+
+    // plan: the two events of T1 would be added to Alice's calendar
+    ours.clear_log();
+    let plans = engine.plan(&run).await.expect("plan");
+    assert!(plans[0].blocked.is_none(), "{:?}", plans[0].blocked);
+    let mut ops: Vec<_> = plans[0]
+        .ops
+        .iter()
+        .map(|o| (o.flow, o.op, o.uid.clone()))
+        .collect();
+    ops.sort_by(|a, b| a.2.cmp(&b.2));
+    assert_eq!(
+        ops,
+        vec![
+            (Flow::In, Op::Add, "e1".to_owned()),
+            (Flow::In, Op::Add, "e2".to_owned())
+        ]
+    );
+    assert!(
+        ours.touched(B_DEFAULT).is_empty() && ours.touched(A_WORK).is_empty(),
+        "the preview reads nothing of the other calendars: {:?}",
+        ours.state.lock().expect("lock").log
+    );
+    assert!(
+        ours.events(A_DEFAULT).is_empty(),
+        "a preview writes nothing"
+    );
+
+    // run
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    ours.clear_log();
+    let report = engine.execute(&run, &gate).await.expect("execute");
+    let r = &report.pairs[0];
+    assert!(matches!(r.outcome, Outcome::Done), "{:?}", r.outcome);
+    assert!(r.done.iter().all(|d| d.error.is_none()), "{:?}", r.done);
+    assert_eq!(r.done.len(), 2);
+    assert_eq!(ours.events(A_DEFAULT).len(), 2);
+    assert_eq!(
+        ours.events(B_DEFAULT),
+        vec!["b1.ics".to_owned()],
+        "Bob's calendar is as it was"
+    );
+    assert!(ours.events(A_WORK).is_empty());
+    assert!(
+        ours.touched(B_DEFAULT).is_empty() && ours.touched(A_WORK).is_empty(),
+        "the run reads and writes nothing of the other calendars: {:?}",
+        ours.state.lock().expect("lock").log
+    );
+    assert!(
+        theirs.touched("/dav/cal/t2/").is_empty(),
+        "T2 is not part of this pair"
+    );
+
+    // the second run is idle, and a change on Alice's side travels out
+    run.pairs[0].expect_base = true;
+    ours.put(A_DEFAULT, "a9.ics", &ics("a9", "Made by Alice"));
+    let again = engine.execute(&run, &gate).await.expect("second run");
+    assert!(
+        matches!(again.pairs[0].outcome, Outcome::Done),
+        "{:?}",
+        again.pairs[0].outcome
+    );
+    assert_eq!(
+        again.pairs[0]
+            .done
+            .iter()
+            .map(|d| (d.planned.flow, d.planned.op, d.planned.uid.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(Flow::Out, Op::Add, "a9")]
+    );
+    assert_eq!(theirs.events("/dav/cal/t1/").len(), 3);
+    assert_eq!(theirs.events("/dav/cal/t2/"), vec!["f1.ics".to_owned()]);
+    assert_eq!(ours.events(B_DEFAULT), vec!["b1.ics".to_owned()]);
+}
+
+#[tokio::test]
+async fn pairs_on_both_clashing_calendars_run_side_by_side() {
+    let ours = ours().await;
+    let theirs = serve(&[("/dav/cal/t1/", "T1"), ("/dav/cal/t2/", "T2")]).await;
+    theirs.put("/dav/cal/t1/", "e1.ics", &ics("e1", "From T1"));
+    theirs.put("/dav/cal/t2/", "f1.ics", &ics("f1", "From T2"));
+    let ep = Endpoints {
+        ours: ours.access(Start::Home, HOME),
+        theirs: theirs.access(Start::Home, HOME),
+    };
+    let mut run = pair_run(
+        A_DEFAULT,
+        "/dav/cal/t1/",
+        ep,
+        false,
+        PairId::mint().expect("id"),
+    );
+    run.pairs.push(PairRun {
+        pair: PairId::mint().expect("id"),
+        ours_href: B_DEFAULT.to_owned(),
+        ours_name: "x".into(),
+        theirs_href: "/dav/cal/t2/".to_owned(),
+        expect_base: false,
+    });
+    let dir = tempfile::tempdir().expect("status dir");
+    let report = VEngine::new(dir.path())
+        .execute(&run, &Open(Arc::new(AtomicBool::new(false))))
+        .await
+        .expect("execute");
+    for p in &report.pairs {
+        assert!(matches!(p.outcome, Outcome::Done), "{:?}", p.outcome);
+    }
+    assert_eq!(ours.events(A_DEFAULT), vec!["e1.ics".to_owned()]);
+    assert_eq!(ours.events(B_DEFAULT), vec!["f1.ics".to_owned()]);
+    assert!(ours.events(A_WORK).is_empty());
+}

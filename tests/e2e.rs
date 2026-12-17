@@ -1125,6 +1125,85 @@ async fn discovery_skips_collections_that_cannot_hold_events() {
     }
 }
 
+/// The real-world case behind 0.3.1: a calendar of a SECOND account shared with alice (Stalwart's ACL sharing) is
+/// listed in alice's home next to her own, under the other account's address, and both end in `default`. The
+/// library refuses two collections with one last segment; calg lists both, and a pair on the shared one writes
+/// into it and nowhere else.
+#[tokio::test]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn a_calendar_shared_from_a_second_account_is_listed_beside_the_own_one_and_a_pair_runs_on_it()
+ {
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let owner = world::SHARER;
+    let shared = world::oidc().shared.clone();
+    let own_default = ours.href("default");
+    // alice's own home also has a calendar called `default` (the server makes one for every account)
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let found = engine
+        .discover(&world::endpoints())
+        .await
+        .expect("discovery does not fail on the shared calendar");
+    eprintln!(
+        "alice's listing (href, name): {:?}",
+        found
+            .ours
+            .iter()
+            .filter(|c| c.href.ends_with("/default/"))
+            .map(|c| (c.href.as_str(), c.name.as_str()))
+            .collect::<Vec<_>>()
+    );
+    let has = |h: &str| {
+        found
+            .ours
+            .iter()
+            .any(|c| calg::vengine::norm_href(&c.href) == calg::vengine::norm_href(h))
+    };
+    assert!(
+        has(&own_default),
+        "her own default is listed: {:?}",
+        found.ours
+    );
+    assert!(
+        has(&shared),
+        "the shared default is listed: {:?}",
+        found.ours
+    );
+
+    // a pair on the shared calendar: theirs holds one event, the shared calendar receives it, her own does not
+    let cal = world::unique("shr");
+    theirs.mkcal(&cal);
+    theirs.put(&cal, "s1", &ics("s1", "For the shared calendar", 0, &[]));
+    let mut run = run_for(&cal, false);
+    run.pairs[0].ours_href = shared.clone();
+    let plans = engine.plan(&run).await.expect("plan");
+    assert!(plans[0].blocked.is_none(), "{:?}", plans[0].blocked);
+    assert_eq!(plans[0].ops.len(), 1, "{:?}", plans[0].ops);
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let report = engine.execute(&run, &gate).await.expect("execute");
+    let r = &report.pairs[0];
+    assert!(
+        matches!(r.outcome, Outcome::Done),
+        "{:?} {:?}",
+        r.outcome,
+        r.done
+    );
+    assert!(r.done.iter().all(|d| d.error.is_none()), "{:?}", r.done);
+    let owners_home = Server {
+        base: format!("http://127.0.0.1:8080/dav/cal/{owner}%40test.local/"),
+        ..ours.clone()
+    };
+    assert_eq!(
+        owners_home.events("default").keys().collect::<Vec<_>>(),
+        vec!["s1"],
+        "the event is in the shared calendar"
+    );
+    assert!(
+        ours.events("default").is_empty(),
+        "alice's own default calendar is untouched"
+    );
+}
+
 // ---- our server takes the person's own sign-in (bearer tokens of the identity provider) ----------------
 
 /// One request to our server with the given Authorization header; the status.

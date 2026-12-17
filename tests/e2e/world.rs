@@ -27,13 +27,22 @@ pub const IDP_ADDR: &str = "127.0.0.1:9100";
 pub const CLIENT: &str = "calg";
 pub const SCOPE: &str = "openid profile offline_access";
 
+/// The second account of the world: its default calendar is shared with alice.
+pub const SHARER: &str = "sharer";
+
 pub struct OidcWorld {
+    /// The address of the shared calendar, as alice's home lists it.
+    pub shared: String,
     pub idp: crate::idp::Idp,
     /// An access token of alice for the client (an hour), for fixtures and for the engine tests.
     pub fixture_token: String,
 }
 
 fn jmap(call: serde_json::Value) -> serde_json::Value {
+    jmap_as("admin", "adminpw", call)
+}
+
+fn jmap_as(user: &str, pass: &str, call: serde_json::Value) -> serde_json::Value {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
@@ -43,7 +52,7 @@ fn jmap(call: serde_json::Value) -> serde_json::Value {
         .post("http://127.0.0.1:8080/jmap")
         .header(
             "Authorization",
-            format!("Basic {}", b64::encode(b"admin:adminpw")),
+            format!("Basic {}", b64::encode(format!("{user}:{pass}").as_bytes())),
         )
         .header("Content-Type", "application/json")
         .send(call.to_string())
@@ -68,6 +77,74 @@ fn jmap_ok(methods: serde_json::Value) -> serde_json::Value {
     answer
 }
 
+/// Another account on our server, and its default calendar shared with alice (read and write), the way a calendar of
+/// a second account (a person, a group) comes into alice's home: Stalwart lists it there next to her own, under the
+/// address of the account that owns it. Returns that address. It has to run BEFORE our server gets its Oidc
+/// directory (`oidc()` does that): an account of an external directory has no credentials to set.
+fn share_default_calendar_with_alice(name: &str) -> String {
+    const PW: &str = "violet-lantern-quartz-ember-93";
+    let cal = [
+        "urn:ietf:params:jmap:core",
+        "urn:ietf:params:jmap:calendars",
+    ];
+    let reg = jmap_ok(serde_json::json!([["x:Account/get", { "ids": null }, "g"]]));
+    let accounts = reg["methodResponses"][0][1]["list"]
+        .as_array()
+        .expect("accounts")
+        .clone();
+    let alice = &accounts
+        .iter()
+        .find(|a| a["name"] == "alice")
+        .expect("alice");
+    let made = jmap_ok(serde_json::json!([[
+        "x:Account/set",
+        { "create": { "n": {
+            "@type": "User",
+            "name": name,
+            "domainId": alice["domainId"],
+            "credentials": { "0": { "@type": "Password", "secret": PW } }
+        } } },
+        "a"
+    ]]));
+    let id = made["methodResponses"][0][1]["created"]["n"]["id"]
+        .as_str()
+        .expect("the new account's id")
+        .to_owned();
+    let user = format!("{name}@test.local");
+    let own = |methods: serde_json::Value| {
+        let answer = jmap_as(
+            &user,
+            PW,
+            serde_json::json!({ "using": cal, "methodCalls": methods }),
+        );
+        assert_ne!(answer["methodResponses"][0][0], "error", "jmap: {answer}");
+        answer
+    };
+    let got = own(serde_json::json!([["Calendar/get", { "accountId": id }, "g"]]));
+    let default = got["methodResponses"][0][1]["list"]
+        .as_array()
+        .expect("calendars")
+        .iter()
+        .find(|c| c["isDefault"] == true)
+        .unwrap_or_else(|| panic!("a default calendar of {user}: {got}"))
+        .clone();
+    let rights = serde_json::json!({
+        "mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true,
+        "mayUpdatePrivate": true, "mayRSVP": true, "mayDelete": false, "mayShare": false,
+        "maySetMetadata": false
+    });
+    let set = own(serde_json::json!([[
+        "Calendar/set",
+        { "accountId": id, "update": { default["id"].as_str().expect("id"): { "shareWith": { alice["id"].as_str().expect("alice id"): rights } } } },
+        "s"
+    ]]));
+    assert!(
+        set["methodResponses"][0][1]["updated"].is_object(),
+        "share: {set}"
+    );
+    format!("/dav/cal/{name}%40test.local/default/")
+}
+
 /// Starts the provider and points our server at it (once per process). Our server then takes only the bearer
 /// tokens of that provider for an account (the claim `mailbox`) and only for the audience `calg`.
 pub fn oidc() -> &'static OidcWorld {
@@ -89,6 +166,7 @@ pub fn oidc() -> &'static OidcWorld {
             })
         });
         let idp = rx.recv().expect("the provider");
+        let shared = share_default_calendar_with_alice(SHARER);
         if std::env::var_os("CALG_E2E_TRACE").is_some() {
             // for a failing run: what our server says about every sign-in (the log is `sw.log` of the world)
             jmap_ok(serde_json::json!([
@@ -136,6 +214,7 @@ pub fn oidc() -> &'static OidcWorld {
         ]]));
         let (fixture_token, _) = idp.issue(CLIENT, SCOPE);
         OidcWorld {
+            shared,
             idp,
             fixture_token,
         }

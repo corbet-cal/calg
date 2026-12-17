@@ -21,11 +21,11 @@ use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use vstorage::{
-    CollectionId, Etag, Href, ItemKind, Result,
+    CollectionId, ErrorKind, Etag, Href, ItemKind, Result,
     base::{
         Collection, CreateItemOptions, FetchedItem, FetchedProperty, Item, ItemVersion, Storage,
     },
-    disco::Discovery,
+    disco::{DiscoveredCollection, Discovery},
     property::Property,
     watch::StorageMonitor,
 };
@@ -182,13 +182,29 @@ fn safe(item: &Item) -> Item {
 
 /// A storage whose reads and writes of items go through [`schedule_agent_client`]: the one place the mail
 /// rule is kept for the write path of either side.
+///
+/// A wrapper can also be pinned to one calendar of the pair that runs on it: the library asks a storage to
+/// discover its collections before every plan and names each by the last segment of its address, and it refuses a
+/// storage whose collections share one (two accounts' calendars under one home: `/dav/cal/a/default/` and
+/// `/dav/cal/b/default/`). A pinned wrapper answers that question with the pair's calendar alone, which is all
+/// the pair ever reads (its mapping names that calendar by its address), so the other calendars of the home
+/// cannot get in the way and are never touched.
 pub struct Mailsafe {
     inner: Arc<dyn Storage>,
+    pin: Option<String>,
 }
 
 impl Mailsafe {
     pub fn wrap(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
-        Arc::new(Mailsafe { inner })
+        Arc::new(Mailsafe { inner, pin: None })
+    }
+
+    /// The wrapper of a pair's side: discovery finds only `href`.
+    pub fn pinned(inner: Arc<dyn Storage>, href: &str) -> Arc<dyn Storage> {
+        Arc::new(Mailsafe {
+            inner,
+            pin: Some(href.to_owned()),
+        })
     }
 }
 
@@ -201,7 +217,17 @@ impl Storage for Mailsafe {
         self.inner.check().await
     }
     async fn discover_collections(&self) -> Result<Discovery> {
-        self.inner.discover_collections().await
+        let Some(href) = &self.pin else {
+            return self.inner.discover_collections().await;
+        };
+        // one collection: its id cannot clash with another
+        let id: CollectionId = "pair".parse().expect("a plain id");
+        Discovery::try_from(vec![DiscoveredCollection::new(
+            href.clone(),
+            id,
+            Vec::new(),
+        )])
+        .map_err(|e| ErrorKind::InvalidData.error(e))
     }
     async fn create_collection(&self, href: &str) -> Result<Collection> {
         self.inner.create_collection(href).await
