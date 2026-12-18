@@ -22,6 +22,7 @@ use crate::declare::{self, Places};
 use crate::engine::{Access, Endpoints, Secret, Start};
 use crate::grants::{Grants, PersonBearer};
 use crate::http::{self, App};
+use crate::push::PushSource;
 use crate::record::{ConnRow, Record};
 use crate::service::{EndpointError, Service, Settings, Wiring};
 use crate::vengine::{self, VEngine};
@@ -49,6 +50,11 @@ pub struct Config {
     pub oidc_issuer: Option<String>,
     pub oidc_client: Option<String>,
     pub interval: Duration,
+    /// Hold one JMAP event stream per person to our server and run their connections when a calendar changes.
+    pub ours_push: bool,
+    /// The JMAP session of our server (`https://jmap.example.org/.well-known/jmap`); without it, the origin of
+    /// `ours_url` with `/.well-known/jmap`.
+    pub ours_jmap_url: Option<String>,
 }
 
 fn encode_path(s: &str) -> String {
@@ -93,15 +99,22 @@ fn read_secret(dir: &Path, rel: &str) -> Result<Secret, String> {
 pub struct FileWiring {
     pub decl: Arc<RwLock<Declaration>>,
     ours_url: String,
+    jmap_session: Option<String>,
     credentials: PathBuf,
     grants: Arc<Grants>,
 }
 
 impl FileWiring {
     pub fn new(decl: Arc<RwLock<Declaration>>, cfg: &Config, grants: Arc<Grants>) -> FileWiring {
+        let jmap_session = cfg.ours_jmap_url.clone().or_else(|| {
+            let (scheme, rest) = cfg.ours_url.split_once("://")?;
+            let host = rest.split('/').next().filter(|h| !h.is_empty())?;
+            Some(format!("{scheme}://{host}/.well-known/jmap"))
+        });
         FileWiring {
             decl,
             ours_url: cfg.ours_url.clone(),
+            jmap_session,
             credentials: cfg.credentials.clone(),
             grants,
         }
@@ -178,6 +191,16 @@ impl Wiring for FileWiring {
                 secret: theirs_secret,
                 bearer: None,
             },
+        })
+    }
+
+    fn push_source(&self, person: &PersonId) -> Option<PushSource> {
+        Some(PushSource {
+            session_url: self.jmap_session.clone()?,
+            bearer: Arc::new(PersonBearer {
+                grants: self.grants.clone(),
+                person: *person,
+            }),
         })
     }
 
@@ -273,6 +296,7 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         FileWiring::new(shared.clone(), &cfg, grants.clone()),
         Settings {
             interval: cfg.interval,
+            ours_push: cfg.ours_push,
             ..Settings::default()
         },
     );

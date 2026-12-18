@@ -31,6 +31,7 @@ pub mod http;
 pub mod jwt;
 pub mod mailsafe;
 pub mod page;
+pub mod push;
 pub mod record;
 pub mod serve;
 pub mod service;

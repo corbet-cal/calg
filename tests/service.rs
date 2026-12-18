@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 use calg::activity::Kind;
 use calg::engine::{EngineError, Fault, Scripted};
 use calg::record::Record;
-use calg::service::{Intent, NoServers, Service, Settings};
+use calg::service::{Intent, NoServers, Service, Settings, Wiring};
 use call::convention::agent::Context;
 use call::convention::envelope::{Actor, Cause};
 use call::convention::external::External;
@@ -28,8 +28,8 @@ fn cx(key: &str) -> Context {
     }
 }
 
-struct W {
-    svc: Service<Arc<Scripted>, NoServers>,
+struct W<Wr: Wiring = NoServers> {
+    svc: Service<Arc<Scripted>, Wr>,
     engine: Arc<Scripted>,
     rec: Record,
     person: PersonId,
@@ -51,10 +51,14 @@ fn op(pair: PairId, uid: &str, flow: Flow, o: Op, title: &str) -> Planned {
 
 /// A live connection with one live pair.
 async fn world(db: &str, settings: Settings) -> W {
+    world_with(db, settings, NoServers).await
+}
+
+async fn world_with<Wr: Wiring>(db: &str, settings: Settings, wiring: Wr) -> W<Wr> {
     let pg = pg::Pg::start();
     let rec = pg.record(db).await;
     let engine = Arc::new(Scripted::default());
-    let svc = Service::new(rec.clone(), engine.clone(), NoServers, settings);
+    let svc = Service::new(rec.clone(), engine.clone(), wiring, settings);
     let person = rec.person("alice").await.expect("person");
     let cal = rec
         .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
@@ -491,5 +495,114 @@ async fn a_tick_runs_the_connection_at_once() {
         rows.iter().any(|r| r.title == "After the tick"),
         "the tick ran the pair now: {rows:?}"
     );
+    w.svc.shutdown();
+}
+
+// ---- our server pushes: one event stream per person ---------------------------------------------------
+
+mod jmap;
+
+/// The scripted wiring with a JMAP server of our side.
+struct PushWiring {
+    session: String,
+    tokens: Arc<jmap::Tokens>,
+}
+
+impl Wiring for PushWiring {
+    async fn endpoints(
+        &self,
+        person: &str,
+        conn: &calg::record::ConnRow,
+    ) -> Result<calg::engine::Endpoints, calg::service::EndpointError> {
+        NoServers.endpoints(person, conn).await
+    }
+    fn push_source(&self, _: &PersonId) -> Option<calg::push::PushSource> {
+        Some(calg::push::PushSource {
+            session_url: self.session.clone(),
+            bearer: self.tokens.clone(),
+        })
+    }
+    fn home(&self, person: &str) -> String {
+        format!("/cal/{person}/")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_change_on_our_server_runs_the_connection_and_the_last_stop_closes_the_stream() {
+    let j = jmap::serve().await;
+    j.accept("t0");
+    let w = world_with(
+        "svc_push",
+        Settings {
+            // an hour: only a kick can start a run
+            interval: Duration::from_secs(3600),
+            timers: true,
+            push: calg::push::PushConfig {
+                ping: 30,
+                debounce: Duration::from_millis(150),
+                backoff: (Duration::from_millis(60), Duration::from_millis(240)),
+            },
+            ..Settings::default()
+        },
+        PushWiring {
+            session: j.session_url(),
+            tokens: jmap::Tokens::new("t0"),
+        },
+    )
+    .await;
+    let runs = |w: &W<PushWiring>| {
+        w.engine
+            .executed()
+            .iter()
+            .filter(|(c, _)| *c == w.conn)
+            .count()
+    };
+    w.svc.start().await.expect("start");
+    assert!(
+        j.until(3000, |j| j.open() == 1).await,
+        "the person's stream is open once the timer runs"
+    );
+    // the first wake of the timer reads the state; let it settle
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let base = runs(&w);
+
+    // a burst of changes: one run
+    for _ in 0..4 {
+        j.change(&["CalendarEvent"]);
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(runs(&w) - base, 1, "a burst runs the connection once");
+    assert_eq!(j.streams().len(), 1, "one stream, not one per pair or run");
+
+    // the person's last live connection stops: the stream is closed
+    w.svc.stop_all(&cx("s"), &w.person).await.expect("stop");
+    assert!(
+        j.until(3000, |j| j.open() == 0).await,
+        "the stream closes with the last live connection"
+    );
+    w.svc.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_off_holds_no_stream() {
+    let j = jmap::serve().await;
+    j.accept("t0");
+    let w = world_with(
+        "svc_push_off",
+        Settings {
+            interval: Duration::from_secs(3600),
+            timers: true,
+            ours_push: false,
+            ..Settings::default()
+        },
+        PushWiring {
+            session: j.session_url(),
+            tokens: jmap::Tokens::new("t0"),
+        },
+    )
+    .await;
+    w.svc.start().await.expect("start");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(j.sessions(), 0, "the server was never asked");
     w.svc.shutdown();
 }

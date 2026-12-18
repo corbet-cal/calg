@@ -308,6 +308,21 @@ impl Wiring for E2eWiring {
     async fn signin(&self, person: &call::id::PersonId) -> Option<String> {
         self.grants.needs_signin(person).await
     }
+    fn push_source(&self, person: &call::id::PersonId) -> Option<calg::push::PushSource> {
+        // our server's JMAP session, with the same sign-in as its calendars
+        let base = Server::ours().base;
+        let (scheme, rest) = base.split_once("://")?;
+        Some(calg::push::PushSource {
+            session_url: format!(
+                "{scheme}://{}/.well-known/jmap",
+                rest.split('/').next().unwrap_or("")
+            ),
+            bearer: Arc::new(PersonBearer {
+                grants: self.grants.clone(),
+                person: *person,
+            }),
+        })
+    }
     fn home(&self, _: &str) -> String {
         Server::ours().home()
     }
@@ -350,6 +365,18 @@ async fn svc(db: &str) -> Svc {
 /// The service with alice signed in at the identity provider (her refresh token kept, sealed, in the record).
 /// An access token is renewed when less than `margin` is left of it.
 async fn svc_with(db: &str, margin: Duration) -> Svc {
+    svc_settings(
+        db,
+        margin,
+        Settings {
+            timers: false,
+            ..Settings::default()
+        },
+    )
+    .await
+}
+
+async fn svc_settings(db: &str, margin: Duration, settings: Settings) -> Svc {
     let w = world::oidc();
     let pg = pg::Pg::start();
     let rec = pg.record(db).await;
@@ -374,10 +401,7 @@ async fn svc_with(db: &str, margin: Duration) -> Svc {
         E2eWiring {
             grants: grants.clone(),
         },
-        Settings {
-            timers: false,
-            ..Settings::default()
-        },
+        settings,
     );
     Svc {
         svc,
@@ -1452,4 +1476,50 @@ async fn a_refused_sign_in_asks_the_person_to_sign_in_again_and_deletes_nothing(
     assert_eq!(s.svc.me(&s.person).await.expect("me").signin, None);
     same(&cal);
     assert_eq!(Server::ours().events(&cal).len(), 4);
+}
+
+/// Our server tells calg: a change in the person's calendar on Stalwart 1.2.4 reaches the outside account in
+/// seconds, although the timer would wait five minutes. The event stream is the person's own JMAP EventSource,
+/// opened with the same bearer as the calendars.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the local world: tests/e2e/run.sh"]
+async fn a_change_on_our_server_is_synced_in_seconds_by_the_event_stream() {
+    let w = svc_settings(
+        "e2e_push",
+        Duration::from_secs(120),
+        Settings {
+            timers: true,
+            interval: Duration::from_secs(300),
+            push: calg::push::PushConfig {
+                debounce: Duration::from_millis(500),
+                ..calg::push::PushConfig::default()
+            },
+            ..Settings::default()
+        },
+    )
+    .await;
+    let _gate = GATE.read().await;
+    let (ours, theirs) = (Server::ours(), Server::theirs());
+    let cal = world::unique("push");
+    let c = w.cell(&cal, true).await;
+    let conn = w.propose("push1", vec![c]).await;
+    w.go_live("push2", &conn.id).await;
+    // the timer ran once as the connection went live, then waits 300 s; only the stream can wake it earlier
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let started = std::time::Instant::now();
+    ours.put(&cal, "push-1", &ics("push-1", "Pushed", 0, &[]));
+    let mut arrived = false;
+    while started.elapsed() < Duration::from_secs(60) {
+        if theirs.events(&cal).contains_key("push-1") {
+            arrived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("push: the change arrived after {:?}", started.elapsed());
+    assert!(
+        arrived,
+        "the change on our server reached theirs well under the 300 s of the timer"
+    );
+    w.svc.shutdown();
 }

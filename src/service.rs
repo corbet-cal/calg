@@ -26,7 +26,7 @@ use call::slots::g::{
     Planned, Preview, Provider,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::activity::{ActRow, Counts, Kind, NewAct};
 use crate::decl::ExternalDecl;
@@ -35,6 +35,7 @@ use crate::engine::{
     Block, Decision, Endpoints, Engine, EngineError, Fault, Gate, Outcome, PairPlan, PairReport,
     PairRun, Run, Winner,
 };
+use crate::push::{self, PushConfig, PushSource};
 use crate::record::{ConnRow, NewConnection, NewPair, PairRow, PreviewRow, Record};
 use crate::view::{CalView, ConnView, HoldRule, MeView, PairView, PreviewView, pair_preview};
 
@@ -108,6 +109,11 @@ pub trait Wiring: Send + Sync + 'static {
     fn signin(&self, _person: &PersonId) -> impl Future<Output = Option<String>> + Send {
         async { None }
     }
+    /// Where the person's JMAP session on our server is and how they log in to it, when our server can tell
+    /// calg about changes (an event stream). `None`: the timer is the only trigger.
+    fn push_source(&self, _person: &PersonId) -> Option<PushSource> {
+        None
+    }
     /// The absolute path of the person's calendar home on our server.
     fn home(&self, person: &str) -> String;
     /// The declaration's entry for a connection, when it is declared.
@@ -151,6 +157,11 @@ pub struct Settings {
     pub timers: bool,
     /// Discover the calendars of a connection again every this many runs.
     pub rediscover_every: u32,
+    /// Hold one event stream per person to our server and kick their live connections when a calendar changes
+    /// (the timer stays the safety net). Off: the timer alone.
+    pub ours_push: bool,
+    /// How that stream is kept.
+    pub push: PushConfig,
 }
 
 impl Default for Settings {
@@ -161,6 +172,8 @@ impl Default for Settings {
             summary_over: 25,
             timers: true,
             rediscover_every: 12,
+            ours_push: true,
+            push: PushConfig::default(),
         }
     }
 }
@@ -247,6 +260,8 @@ struct Inner<E, W> {
     wiring: W,
     settings: Settings,
     ctls: Mutex<HashMap<ConnectionId, Arc<Ctl>>>,
+    /// One event stream per person (the stop signal of its task).
+    pushes: Mutex<HashMap<PersonId, watch::Sender<bool>>>,
     hub: broadcast::Sender<ActRow>,
     envelopes: Mutex<Vec<Envelope>>,
     shutdown: AtomicBool,
@@ -383,6 +398,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 wiring,
                 settings,
                 ctls: Mutex::new(HashMap::new()),
+                pushes: Mutex::new(HashMap::new()),
                 hub,
                 envelopes: Mutex::new(Vec::new()),
                 shutdown: AtomicBool::new(false),
@@ -1383,8 +1399,14 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .await?;
         }
         self.void(connection).await?;
-        if let Some(flag) = self.ctl(connection).current.lock().expect("lock").as_ref() {
+        let ctl = self.ctl(connection);
+        if let Some(flag) = ctl.current.lock().expect("lock").as_ref() {
             flag.store(true, Ordering::SeqCst);
+        }
+        // a timer that sleeps wakes, sees the connection is no longer live and ends (and with the person's last
+        // live connection, so does their event stream)
+        if ctl.task.load(Ordering::SeqCst) {
+            ctl.kick.notify_one();
         }
         Ok(rec.connection(connection).await?)
     }
@@ -1619,6 +1641,67 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             ctl.kick.notify_waiters();
             ctl.kick.notify_one();
         }
+        for stop in self.inner.pushes.lock().expect("lock").values() {
+            let _ = stop.send(true);
+        }
+    }
+
+    /// Kicks every live connection of a person (our server said a calendar of theirs changed).
+    async fn kick_live(&self, person: PersonId) {
+        let Ok(conns) = self.inner.rec.connections(&person).await else {
+            return;
+        };
+        for c in conns {
+            if c.state == ConnectionState::Live {
+                self.kick(&c.id);
+            }
+        }
+    }
+
+    /// Opens the person's one event stream, unless it is open already, push is off, or our server has none.
+    fn ensure_push(&self, person: PersonId) {
+        if !self.inner.settings.ours_push {
+            return;
+        }
+        let Some(source) = self.inner.wiring.push_source(&person) else {
+            return;
+        };
+        let (stop, stopped) = watch::channel(false);
+        {
+            let mut open = self.inner.pushes.lock().expect("lock");
+            if open.contains_key(&person) {
+                return;
+            }
+            open.insert(person, stop);
+        }
+        let svc = self.clone();
+        let cfg = self.inner.settings.push.clone();
+        tokio::spawn(async move {
+            let on_change: Arc<dyn Fn() + Send + Sync> = {
+                let svc = svc.clone();
+                Arc::new(move || {
+                    let svc = svc.clone();
+                    tokio::spawn(async move { svc.kick_live(person).await });
+                })
+            };
+            push::run(source, cfg, stopped, on_change).await;
+            // the task is over: a closed entry is no stream, so a later start may open one again
+            let mut open = svc.inner.pushes.lock().expect("lock");
+            if open.get(&person).is_some_and(watch::Sender::is_closed) {
+                open.remove(&person);
+            }
+        });
+    }
+
+    /// Closes the person's stream when none of their connections is live any more.
+    async fn release_push(&self, person: PersonId) {
+        let live = match self.inner.rec.connections(&person).await {
+            Ok(c) => c.iter().any(|c| c.state == ConnectionState::Live),
+            Err(_) => true,
+        };
+        if !live && let Some(stop) = self.inner.pushes.lock().expect("lock").remove(&person) {
+            let _ = stop.send(true);
+        }
     }
 
     fn ensure_task(&self, connection: &ConnectionId) {
@@ -1629,8 +1712,15 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let svc = self.clone();
         let id = *connection;
         tokio::spawn(async move {
+            let person = svc.inner.rec.connection(&id).await.ok().map(|c| c.person);
+            if let Some(p) = person {
+                svc.ensure_push(p);
+            }
             svc.timer(id).await;
             svc.ctl(&id).task.store(false, Ordering::SeqCst);
+            if let Some(p) = person {
+                svc.release_push(p).await;
+            }
         });
     }
 

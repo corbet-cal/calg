@@ -60,6 +60,12 @@ struct ServeArgs {
     /// Seconds between two runs of a live connection
     #[arg(long, default_value_t = 300, env = "CALG_INTERVAL")]
     interval: u64,
+    /// Hold one JMAP event stream per person to our server, so a change there runs their connections at once (the interval stays the safety net); `--ours-push=false` turns it off
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "CALG_OURS_PUSH")]
+    ours_push: bool,
+    /// The JMAP session of our server (default: the origin of --ours-url with /.well-known/jmap)
+    #[arg(long, env = "CALG_OURS_JMAP_URL")]
+    ours_jmap_url: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -145,6 +151,8 @@ fn main() -> ExitCode {
             oidc_issuer: a.oidc_issuer,
             oidc_client: a.oidc_client,
             interval: std::time::Duration::from_secs(a.interval),
+            ours_push: a.ours_push,
+            ours_jmap_url: a.ours_jmap_url,
         };
         return match rt.block_on(calg::serve::serve(cfg)) {
             Ok(()) => ExitCode::SUCCESS,
