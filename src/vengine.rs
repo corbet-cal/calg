@@ -371,13 +371,14 @@ impl VEngine {
             .ok_or_else(|| EngineError::other("connecting: the address has no host"))?
             .to_owned();
         let port = url.port_u16().unwrap_or(service.default_port());
+        // No well-known address answers (a 4xx that is not a refused login, as iCloud's 400): the address given
+        // is the context path (RFC 6764), and the principal is asked there. Only a failure stays an error, so a
+        // refused login is still seen as one.
         web.base_url = web
             .find_context_path(service, &host, port)
             .await
             .map_err(|e| err("connecting", &e, tap))?
-            .ok_or_else(|| {
-                EngineError::other("connecting: no usable address found for the service")
-            })?;
+            .unwrap_or_else(|| url.clone());
         let base = web.base_url.clone();
         let caldav = CalDavClient::new(web);
         let principal = caldav

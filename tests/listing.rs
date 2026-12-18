@@ -43,6 +43,11 @@ struct Store {
     log: Vec<String>,
     /// a server without the well-known address (404), such as one whose address is its home
     no_wellknown: bool,
+    /// a server that answers the well-known address with 400 and no `Location` (iCloud), and a Depth 1 PROPFIND on
+    /// `/` with 400; its calendar home set is an ABSOLUTE address
+    icloud_like: bool,
+    /// a server that refuses the login at the very first request, the well-known address
+    refuses_login: bool,
 }
 
 struct Fake {
@@ -146,8 +151,14 @@ async fn handle(
     }
     // the provider's way in: the well-known address, the principal and its home set
     if method == Method::GET && path == "/.well-known/caldav" {
+        if st.refuses_login {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         if st.no_wellknown {
             return StatusCode::NOT_FOUND.into_response();
+        }
+        if st.icloud_like {
+            return StatusCode::BAD_REQUEST.into_response();
         }
         return (
             StatusCode::MOVED_PERMANENTLY,
@@ -162,9 +173,23 @@ async fn handle(
         ));
     }
     if method.as_str() == "PROPFIND" && body.contains("calendar-home-set") {
+        // iCloud names the home by an absolute address on a partition host
+        let home = if st.icloud_like {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("127.0.0.1");
+            format!("http://{host}{HOME}")
+        } else {
+            HOME.to_owned()
+        };
         return multistatus(&format!(
-            "<D:response><D:href>{path}</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>{HOME}</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            "<D:response><D:href>{path}</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>{home}</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         ));
+    }
+    // iCloud: the root is no calendar home; listing calendars there is a 400
+    if st.icloud_like && method.as_str() == "PROPFIND" && path == "/" {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     // the home: its calendars
     if method.as_str() == "PROPFIND" && norm == norm_href(HOME) {
@@ -385,6 +410,48 @@ async fn a_server_without_a_well_known_address_is_listed_from_the_address_itself
         .await
         .expect("discovery");
     assert_eq!(found.theirs.len(), 1, "{:?}", found.theirs);
+}
+
+#[tokio::test]
+async fn a_provider_whose_well_known_answers_400_is_listed_through_its_principal() {
+    // iCloud: the well-known address answers 400 without a `Location`; that is no "no well-known here" that sends
+    // the listing to the address itself (a Depth 1 PROPFIND on `/` is a 400): the address given is the context
+    // path, the principal and its (absolute) home set lead to the calendars
+    let (ours, theirs) = (ours().await, ours().await);
+    theirs.state.lock().expect("lock").icloud_like = true;
+    let dir = tempfile::tempdir().expect("status dir");
+    let found = VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Context, "/"),
+        })
+        .await
+        .expect("discovery through the principal after a 400 on the well-known address");
+    assert_eq!(found.theirs.len(), 3, "{:?}", found.theirs);
+    let log = theirs.state.lock().expect("lock").log.clone();
+    assert!(
+        log.iter().any(|l| l == "GET /.well-known/caldav"),
+        "the context path was asked for: {log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l == &format!("PROPFIND {HOME}")),
+        "the calendars were listed at the home: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_login_at_the_well_known_address_is_a_refused_login() {
+    let (ours, theirs) = (ours().await, ours().await);
+    theirs.state.lock().expect("lock").refuses_login = true;
+    let dir = tempfile::tempdir().expect("status dir");
+    let e = VEngine::new(dir.path())
+        .discover(&Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Context, "/"),
+        })
+        .await
+        .expect_err("the login is refused");
+    assert!(e.fault.refused(), "{e:?}");
 }
 
 fn pair_run(
