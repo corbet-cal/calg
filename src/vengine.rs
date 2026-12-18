@@ -24,9 +24,9 @@ use vstorage::{
     base::{Item, Storage},
     caldav::CalDavStorage,
     libdav::{
-        CalDavClient,
-        caldav::{FindCalendarHomeSet, FindCalendars, service_for_url},
-        dav::WebDavClient,
+        CalDavClient, PropertyName,
+        caldav::{FindCalendarHomeSet, service_for_url},
+        dav::{FindCollections, WebDavClient},
         names,
     },
     property::Property,
@@ -213,6 +213,24 @@ pub fn shared_segment_note(cals: &[DiscCal]) -> Option<String> {
     })
 }
 
+/// The Apple calendar-server change tag of a collection (`getctag`): it changes whenever the collection's
+/// contents do. Not every server has it (Stalwart does not).
+static CTAG: PropertyName = PropertyName::from_static("http://calendarserver.org/ns/", "getctag");
+
+/// The change marker of one calendar from what its server gave: the ctag and the sync token, whichever exist.
+/// `None` when the server gives neither, so nothing is known about the calendar and its pair always runs.
+pub fn marker_of(ctag: Option<&str>, sync_token: Option<&str>) -> Option<String> {
+    let clean = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
+    match (ctag, sync_token) {
+        (None, None) => None,
+        (c, t) => Some(format!(
+            "ctag={};token={}",
+            c.map(clean).unwrap_or_default(),
+            t.map(clean).unwrap_or_default()
+        )),
+    }
+}
+
 /// A collection address compared without the spelling of its percent escapes or its trailing slash.
 pub fn norm_href(h: &str) -> String {
     let b = h.as_bytes();
@@ -351,6 +369,37 @@ impl VEngine {
         self.status_dir.join(format!("{pair}.status"))
     }
 
+    fn marks_path(&self, pair: &PairId) -> PathBuf {
+        self.status_dir.join(format!("{pair}.marks"))
+    }
+
+    /// The markers of the two calendars as they stood when the pair's last run succeeded: ours, then theirs.
+    fn read_marks(&self, pair: &PairId) -> Option<(String, String)> {
+        let text = std::fs::read_to_string(self.marks_path(pair)).ok()?;
+        let mut lines = text.lines();
+        let (a, b) = (lines.next()?, lines.next()?);
+        (!a.is_empty() && !b.is_empty()).then(|| (a.to_owned(), b.to_owned()))
+    }
+
+    /// Keeps the markers (written whole, then moved into place); a failure to write only costs the next run its
+    /// skip.
+    fn write_marks(&self, pair: &PairId, marks: &(String, String)) {
+        let path = self.marks_path(pair);
+        let tmp = path.with_extension("marks.tmp");
+        let text = format!("{}\n{}\n", marks.0, marks.1);
+        if std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn clear_marks(&self, pair: &PairId) {
+        let _ = std::fs::remove_file(self.marks_path(pair));
+    }
+
     /// Where the calendars of a server are listed from, by one discovery mode: the home itself, or the calendar
     /// home set of the person's principal under the context path. The request goes through the guarded client.
     /// Returns the base address the storage is built on and the homes.
@@ -482,52 +531,96 @@ impl VEngine {
         })
     }
 
-    /// The listing of a side: (href, name). One PROPFIND (Depth 1) per home, as the library does it, but the
-    /// calendars are told apart by their whole address: two with the same last segment under different parents
-    /// are two calendars.
+    /// The listing of a side: (href, name) and the change marker of each calendar. One PROPFIND (Depth 1) per
+    /// home, as the library does it, but the calendars are told apart by their whole address: two with the same
+    /// last segment under different parents are two calendars. The same request asks for `getctag` and
+    /// `sync-token`, so the markers cost no request of their own.
+    async fn listing_marked(
+        whence: &Whence,
+        stop: &Arc<AtomicBool>,
+        tap: &Arc<Tap>,
+    ) -> Result<Vec<(DiscCal, Option<String>)>, EngineError> {
+        let caldav = CalDavClient::new(WebDavClient::new(
+            whence.base.clone(),
+            dav::guarded(&whence.access, stop.clone(), tap.clone()),
+        ));
+        let mut out: Vec<(DiscCal, Option<String>)> = Vec::new();
+        for home in &whence.homes {
+            let found = caldav
+                .request(
+                    FindCollections::new(home.path())
+                        .with_collection_type(&names::CALENDAR)
+                        .with_additional_properties(&[
+                            &names::DISPLAY_NAME,
+                            &CTAG,
+                            &names::SYNC_TOKEN,
+                        ]),
+                )
+                .await
+                .map_err(|e| err("listing calendars", &e, tap))?
+                .collections;
+            for c in found {
+                // the same calendar named twice (two homes that overlap) is one
+                if out
+                    .iter()
+                    .any(|(o, _)| norm_href(&o.href) == norm_href(&c.href))
+                {
+                    continue;
+                }
+                let value = |n: &PropertyName| {
+                    c.properties
+                        .iter()
+                        .find(|(p, _)| **p == *n)
+                        .and_then(|(_, v)| v.clone())
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                };
+                let name = value(&names::DISPLAY_NAME).unwrap_or_else(|| {
+                    c.href
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                let marker = marker_of(
+                    value(&CTAG).as_deref(),
+                    value(&names::SYNC_TOKEN).as_deref(),
+                );
+                out.push((DiscCal { href: c.href, name }, marker));
+            }
+        }
+        // after the overlap dedupe: the first live listing shows the cause in the person's real home
+        let cals: Vec<DiscCal> = out.iter().map(|(c, _)| c.clone()).collect();
+        if let Some(note) = shared_segment_note(&cals) {
+            log::info!("{note}");
+        }
+        Ok(out)
+    }
+
     async fn listing(
         whence: &Whence,
         stop: &Arc<AtomicBool>,
         tap: &Arc<Tap>,
     ) -> Result<Vec<DiscCal>, EngineError> {
-        let caldav = CalDavClient::new(WebDavClient::new(
-            whence.base.clone(),
-            dav::guarded(&whence.access, stop.clone(), tap.clone()),
-        ));
-        let mut out: Vec<DiscCal> = Vec::new();
-        for home in &whence.homes {
-            let found = caldav
-                .request(FindCalendars::new(home.path()))
-                .await
-                .map_err(|e| err("listing calendars", &e, tap))?
-                .calendars;
-            for c in found {
-                // the same calendar named twice (two homes that overlap) is one
-                if out.iter().any(|o| norm_href(&o.href) == norm_href(&c.href)) {
-                    continue;
-                }
-                let name = c
-                    .properties
-                    .iter()
-                    .find(|(n, _)| **n == names::DISPLAY_NAME)
-                    .and_then(|(_, v)| v.clone())
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        c.href
-                            .trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("")
-                            .to_owned()
-                    });
-                out.push(DiscCal { href: c.href, name });
-            }
-        }
-        // after the overlap dedupe: the first live listing shows the cause in the person's real home
-        if let Some(note) = shared_segment_note(&out) {
-            log::info!("{note}");
-        }
-        Ok(out)
+        Ok(Self::listing_marked(whence, stop, tap)
+            .await?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect())
+    }
+
+    /// Both sides' listings with the change markers of their calendars.
+    async fn listings_marked(
+        sides: &Sides,
+    ) -> (
+        Result<Vec<(DiscCal, Option<String>)>, EngineError>,
+        Result<Vec<(DiscCal, Option<String>)>, EngineError>,
+    ) {
+        tokio::join!(
+            Self::listing_marked(&sides.whence_a, &sides.stop, &sides.tap),
+            Self::listing_marked(&sides.whence_b, &sides.stop, &sides.tap)
+        )
     }
 
     /// Both sides' listings.
@@ -868,10 +961,13 @@ impl Engine for VEngine {
     async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
         let stop = gate.stop_flag();
         let sides = self.sides(&run.endpoints, stop.clone()).await?;
-        let (ours, theirs) = Self::listings(&sides).await;
+        let (ours, theirs) = Self::listings_marked(&sides).await;
         let (mut ours, theirs) = (ours?, theirs?);
         let mut reports = Vec::new();
-        for pr in &run.pairs {
+        // the markers each pair saw at the start of this run (both sides known), and the pairs skipped for them
+        let mut seen: Vec<Option<(String, String)>> = vec![None; run.pairs.len()];
+        let mut skipped = vec![false; run.pairs.len()];
+        for (idx, pr) in run.pairs.iter().enumerate() {
             let report = |plan: PairPlan, outcome| PairReport {
                 plan,
                 outcome,
@@ -885,9 +981,9 @@ impl Engine for VEngine {
                 reports.push(report(blank, Outcome::Stopped));
                 continue;
             }
-            let Some(t) = theirs
+            let Some((t, t_marker)) = theirs
                 .iter()
-                .find(|c| norm_href(&c.href) == norm_href(&pr.theirs_href))
+                .find(|(c, _)| norm_href(&c.href) == norm_href(&pr.theirs_href))
             else {
                 reports.push(report(
                     blank,
@@ -896,11 +992,15 @@ impl Engine for VEngine {
                 continue;
             };
             // E6: our calendar is made, or verified, before every run
+            let o_marker = ours
+                .iter()
+                .find(|(c, _)| norm_href(&c.href) == norm_href(&pr.ours_href))
+                .and_then(|(_, m)| m.clone());
             let ours_href = match ours
                 .iter()
-                .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href))
+                .find(|(c, _)| norm_href(&c.href) == norm_href(&pr.ours_href))
             {
-                Some(o) => o.href.clone(),
+                Some((o, _)) => o.href.clone(),
                 None => match sides.a.create_collection(&pr.ours_href).await {
                     Ok(_) => {
                         let _ = sides
@@ -916,10 +1016,13 @@ impl Engine for VEngine {
                             .iter()
                             .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href))
                             .map_or_else(|| pr.ours_href.clone(), |c| c.href.clone());
-                        ours.push(DiscCal {
-                            href: spelled.clone(),
-                            name: pr.ours_name.clone(),
-                        });
+                        ours.push((
+                            DiscCal {
+                                href: spelled.clone(),
+                                name: pr.ours_name.clone(),
+                            },
+                            None,
+                        ));
                         spelled
                     }
                     Err(e) => {
@@ -937,6 +1040,19 @@ impl Engine for VEngine {
                     }
                 },
             };
+            // Both calendars show the markers they had when this pair last ran with success: nothing changed on
+            // either side, so the pair is not even planned. A side that gives no marker is never skipped.
+            if let (Some(o), Some(t)) = (o_marker, t_marker.clone()) {
+                let marks = (o, t);
+                if self.status_path(&pr.pair).exists()
+                    && self.read_marks(&pr.pair).as_ref() == Some(&marks)
+                {
+                    skipped[idx] = true;
+                    reports.push(report(blank, Outcome::Done));
+                    continue;
+                }
+                seen[idx] = Some(marks);
+            }
             let mut planned = match self
                 .plan_pair(&sides, pr, &ours_href, &t.href, run.winner, true)
                 .await
@@ -1029,6 +1145,21 @@ impl Engine for VEngine {
                 outcome,
                 done,
             });
+        }
+        // The markers are kept only for a pair that ran through without a single failure; any other end forgets
+        // them, so the next run looks at the pair again. They are the ones read before the run: a run that wrote
+        // changes the calendar it wrote to, so the run after it looks once more and keeps the settled markers.
+        for (idx, pr) in run.pairs.iter().enumerate() {
+            if skipped[idx] {
+                continue;
+            }
+            let clean = reports.get(idx).is_some_and(|r| {
+                matches!(r.outcome, Outcome::Done) && r.done.iter().all(|d| d.error.is_none())
+            });
+            match (&seen[idx], clean) {
+                (Some(marks), true) => self.write_marks(&pr.pair, marks),
+                _ => self.clear_marks(&pr.pair),
+            }
         }
         let backoff = sides.tap.busy().map(|retry_after| Backoff { retry_after });
         Ok(Report {

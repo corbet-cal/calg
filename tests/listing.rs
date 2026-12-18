@@ -65,6 +65,10 @@ struct Store {
     reads: Vec<String>,
     /// the authority of an absolute calendar home set (default: the host the request came to)
     home_host: Option<String>,
+    /// the home listing carries `CS:getctag` of every calendar (it changes with the calendar's contents)
+    ctag: bool,
+    /// the home listing carries `D:sync-token` of every calendar
+    token: bool,
 }
 
 struct Fake {
@@ -291,8 +295,19 @@ async fn handle(
     if method.as_str() == "PROPFIND" && norm == norm_href(&home_path(&st)) {
         let mut r = String::new();
         for (href, cal) in &st.cals {
+            // a change marker is the number of changes the calendar has seen
+            let n = st.changes.iter().filter(|(_, h, _, _)| h == href).count();
+            let mut marks = String::new();
+            if st.ctag {
+                marks.push_str(&format!(
+                    "<CS:getctag xmlns:CS=\"http://calendarserver.org/ns/\">ctag-{n}</CS:getctag>"
+                ));
+            }
+            if st.token {
+                marks.push_str(&format!("<D:sync-token>data:,{n}</D:sync-token>"));
+            }
             r.push_str(&format!(
-                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:getetag>\"c\"</D:getetag><D:displayname>{}</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:getetag>\"c\"</D:getetag><D:displayname>{}</D:displayname>{marks}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
                 cal.name
             ));
         }
@@ -1104,4 +1119,189 @@ async fn a_server_without_sync_collection_is_still_listed_in_full() {
     assert!(r.pairs[0].done.is_empty());
     assert!(reads(&ours, &theirs).0 >= 2, "the calendars are listed");
     assert_eq!(ours.events(O1), ["e1.ics"]);
+}
+
+// ---- change markers: a pair whose calendars did not change is not run ----------------------------------
+
+/// Two servers with sync-collection and change markers: ours gives only a sync token (Stalwart 1.2.4), theirs
+/// only a ctag, so "whichever the server gives" is tested on both shapes at once.
+async fn two_servers_with_markers() -> (Fake, Fake) {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    ours.state.lock().expect("lock").token = true;
+    theirs.state.lock().expect("lock").ctag = true;
+    (ours, theirs)
+}
+
+/// The requests a server saw since the log was cleared.
+fn seen(f: &Fake) -> Vec<String> {
+    f.state.lock().expect("lock").log.clone()
+}
+
+/// Runs until the pair is settled: the first run copies, the second sees what the first one wrote, the third
+/// is skipped.
+async fn settle(engine: &VEngine, gate: &Open, ours: &Fake, theirs: &Fake, pair: PairId) {
+    engine
+        .execute(&run_of(ours, theirs, pair, false), gate)
+        .await
+        .expect("first");
+    engine
+        .execute(&run_of(ours, theirs, pair, true), gate)
+        .await
+        .expect("second");
+}
+
+#[tokio::test]
+async fn an_unchanged_pair_costs_one_home_listing_per_side() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    for i in 0..5 {
+        theirs.put(T1, &format!("e{i}.ics"), &ics(&format!("e{i}"), "Event"));
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+    assert_eq!(ours.events(O1).len(), 5);
+
+    ours.clear_log();
+    theirs.clear_log();
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("quiet");
+    assert!(matches!(r.pairs[0].outcome, Outcome::Done));
+    assert!(r.pairs[0].done.is_empty());
+    assert_eq!(
+        seen(&ours),
+        ["PROPFIND /dav/cal/"],
+        "ours: the home, nothing else"
+    );
+    assert_eq!(
+        seen(&theirs),
+        ["PROPFIND /dav/cal/"],
+        "theirs: the home, nothing else"
+    );
+    assert_eq!(r.requests, 2, "one request per side");
+    // and again: the markers were kept
+    ours.clear_log();
+    theirs.clear_log();
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("quiet again");
+    assert_eq!(seen(&ours).len() + seen(&theirs).len(), 2);
+}
+
+#[tokio::test]
+async fn a_changed_marker_on_either_side_runs_the_pair() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+
+    // a change on their side (a ctag moves): it arrives on ours
+    theirs.put(T1, "e2.ics", &ics("e2", "Two, theirs"));
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("theirs changed");
+    assert_eq!(r.pairs[0].done.len(), 1, "{:?}", r.pairs[0].done);
+    let mut mine = ours.events(O1);
+    mine.sort();
+    assert_eq!(mine, ["e1.ics", "e2.ics"]);
+
+    // a change on ours (a sync token moves): it arrives on theirs
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("settle");
+    ours.put(O1, "o3.ics", &ics("o3", "Three, ours"));
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("ours changed");
+    assert_eq!(r.pairs[0].done.len(), 1, "{:?}", r.pairs[0].done);
+    assert!(theirs.events(T1).contains(&"o3.ics".to_owned()));
+
+    // and the pair settles into skipping again
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("settle");
+    ours.clear_log();
+    theirs.clear_log();
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("skipped");
+    assert_eq!(seen(&ours).len() + seen(&theirs).len(), 2);
+}
+
+#[tokio::test]
+async fn a_server_without_markers_runs_the_pair_every_time() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+    ours.clear_log();
+    theirs.clear_log();
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("third");
+    assert_eq!(
+        reads(&ours, &theirs).1,
+        2,
+        "the pair asked both servers what changed"
+    );
+}
+
+#[tokio::test]
+async fn markers_on_one_side_only_never_skip() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    ours.state.lock().expect("lock").token = true;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+    ours.clear_log();
+    theirs.clear_log();
+    engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("third");
+    assert_eq!(
+        reads(&ours, &theirs).1,
+        2,
+        "theirs has no marker: the pair runs"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_status_file_is_seen_and_not_skipped() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+    std::fs::remove_file(dir.path().join(format!("{pair}.status"))).expect("the status file");
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("run");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Blocked(_)),
+        "a pair that ran before and lost its record stops: {:?}",
+        r.pairs[0].outcome
+    );
 }
