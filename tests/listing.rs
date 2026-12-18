@@ -48,6 +48,16 @@ struct Store {
     icloud_like: bool,
     /// a server that refuses the login at the very first request, the well-known address
     refuses_login: bool,
+    /// the well-known address answers with this redirect (status, `Location`) instead of the default 301 to `/dav/`
+    redirect: Option<(u16, String)>,
+    /// the principal is found only under this path (a context path the well-known address leads to)
+    context: Option<String>,
+    /// a server without principals (Radicale-style): the address is the home itself
+    no_principal: bool,
+    /// the calendar home (default `HOME`)
+    home: String,
+    /// the authority of an absolute calendar home set (default: the host the request came to)
+    home_host: Option<String>,
 }
 
 struct Fake {
@@ -129,6 +139,14 @@ fn hrefs(body: &str) -> Vec<String> {
 const HOME: &str = "/dav/cal/";
 const PRINCIPAL: &str = "/principals/u/";
 
+fn home_path(st: &Store) -> String {
+    if st.home.is_empty() {
+        HOME.to_owned()
+    } else {
+        st.home.clone()
+    }
+}
+
 async fn handle(
     State(state): State<Arc<Mutex<Store>>>,
     method: Method,
@@ -160,6 +178,14 @@ async fn handle(
         if st.icloud_like {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        if let Some((code, to)) = &st.redirect {
+            return (
+                StatusCode::from_u16(*code).expect("a status"),
+                [(header::LOCATION, to.clone())],
+                "",
+            )
+                .into_response();
+        }
         return (
             StatusCode::MOVED_PERMANENTLY,
             [(header::LOCATION, "/dav/")],
@@ -168,6 +194,10 @@ async fn handle(
             .into_response();
     }
     if method.as_str() == "PROPFIND" && body.contains("current-user-principal") {
+        let outside = st.context.as_ref().is_some_and(|c| !path.starts_with(c));
+        if st.no_principal || outside {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         return multistatus(&format!(
             "<D:response><D:href>{path}</D:href><D:propstat><D:prop><D:current-user-principal><D:href>{PRINCIPAL}</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         ));
@@ -175,13 +205,16 @@ async fn handle(
     if method.as_str() == "PROPFIND" && body.contains("calendar-home-set") {
         // iCloud names the home by an absolute address on a partition host
         let home = if st.icloud_like {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("127.0.0.1");
-            format!("http://{host}{HOME}")
+            let host = st.home_host.clone().unwrap_or_else(|| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("127.0.0.1")
+                    .to_owned()
+            });
+            format!("http://{host}{}", home_path(&st))
         } else {
-            HOME.to_owned()
+            home_path(&st)
         };
         return multistatus(&format!(
             "<D:response><D:href>{path}</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>{home}</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
@@ -192,7 +225,7 @@ async fn handle(
         return StatusCode::BAD_REQUEST.into_response();
     }
     // the home: its calendars
-    if method.as_str() == "PROPFIND" && norm == norm_href(HOME) {
+    if method.as_str() == "PROPFIND" && norm == norm_href(&home_path(&st)) {
         let mut r = String::new();
         for (href, cal) in &st.cals {
             r.push_str(&format!(
@@ -412,31 +445,120 @@ async fn a_server_without_a_well_known_address_is_listed_from_the_address_itself
     assert_eq!(found.theirs.len(), 1, "{:?}", found.theirs);
 }
 
-#[tokio::test]
-async fn a_provider_whose_well_known_answers_400_is_listed_through_its_principal() {
-    // iCloud: the well-known address answers 400 without a `Location`; that is no "no well-known here" that sends
-    // the listing to the address itself (a Depth 1 PROPFIND on `/` is a 400): the address given is the context
-    // path, the principal and its (absolute) home set lead to the calendars
-    let (ours, theirs) = (ours().await, ours().await);
-    theirs.state.lock().expect("lock").icloud_like = true;
+/// Discovery of the provider side `theirs` (a `Start::Context` address), with a plain server of our own.
+async fn discover_theirs(
+    theirs: &Fake,
+    path: &str,
+) -> Result<calg::engine::Discovered, calg::engine::EngineError> {
+    let ours = ours().await;
     let dir = tempfile::tempdir().expect("status dir");
-    let found = VEngine::new(dir.path())
+    VEngine::new(dir.path())
         .discover(&Endpoints {
             ours: ours.access(Start::Home, HOME),
-            theirs: theirs.access(Start::Context, "/"),
+            theirs: theirs.access(Start::Context, path),
         })
+        .await
+}
+
+fn log_of(f: &Fake) -> Vec<String> {
+    f.state.lock().expect("lock").log.clone()
+}
+
+#[tokio::test]
+async fn icloud_shape_a_400_on_the_well_known_address_and_an_absolute_home_on_another_host() {
+    // iCloud: the well-known address answers 400 without a `Location`; a Depth 1 PROPFIND on `/` is a 400; the
+    // principal comes from `/`; the calendar home set is an ABSOLUTE address on a partition host. RFC 6764: no
+    // well-known address means the address given is the context path. The home is served on both hosts so the
+    // test does not depend on the choice; calg lists it on the host it sends its requests to (the given one:
+    // the path of the home is what counts, the request keeps the guarded client of the given address).
+    let (main, partition) = (ours().await, ours().await);
+    {
+        let mut st = main.state.lock().expect("lock");
+        st.icloud_like = true;
+        st.home_host = Some(partition.base.trim_start_matches("http://").to_owned());
+    }
+    let found = discover_theirs(&main, "/")
         .await
         .expect("discovery through the principal after a 400 on the well-known address");
     assert_eq!(found.theirs.len(), 3, "{:?}", found.theirs);
-    let log = theirs.state.lock().expect("lock").log.clone();
+    let (log, plog) = (log_of(&main), log_of(&partition));
     assert!(
         log.iter().any(|l| l == "GET /.well-known/caldav"),
         "the context path was asked for: {log:?}"
     );
     assert!(
         log.iter().any(|l| l == &format!("PROPFIND {HOME}")),
-        "the calendars were listed at the home: {log:?}"
+        "the calendars were listed at the home, on the host given: {log:?}"
     );
+    assert!(plog.is_empty(), "the partition host is not asked: {plog:?}");
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_well_known_address_leads_to_the_context_path() {
+    // 301, 302 and 307 to a context path: the principal and the home are found under it
+    for code in [301, 302, 307] {
+        let theirs = ours().await;
+        {
+            let mut st = theirs.state.lock().expect("lock");
+            st.redirect = Some((code, "/ctx/".into()));
+            st.context = Some("/ctx/".into());
+        }
+        let found = discover_theirs(&theirs, "/")
+            .await
+            .unwrap_or_else(|e| panic!("{code}: {e:?}"));
+        assert_eq!(found.theirs.len(), 3, "{code}: {:?}", found.theirs);
+        let log = log_of(&theirs);
+        assert!(
+            log.iter().any(|l| l == "PROPFIND /ctx/"),
+            "{code}: the principal was asked under the context path: {log:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_404_on_the_well_known_address_makes_the_address_given_the_context_path() {
+    // no well-known address: the given address `/ctx/` is the context path, the principal is found there (and
+    // nowhere else), and the home is not the address itself
+    let theirs = serve(&[("/dav/cal/t1/", "T1")]).await;
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.no_wellknown = true;
+        st.context = Some("/ctx/".into());
+    }
+    let found = discover_theirs(&theirs, "/ctx/")
+        .await
+        .expect("discovery from the given address");
+    assert_eq!(found.theirs.len(), 1, "{:?}", found.theirs);
+    let log = log_of(&theirs);
+    assert!(
+        log.iter().any(|l| l == "PROPFIND /ctx/"),
+        "the principal was asked at the given address: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_relative_home_href_on_the_same_host_is_listed() {
+    let theirs = serve(&[("/calendars/user/x/", "X"), ("/calendars/user/y/", "Y")]).await;
+    theirs.state.lock().expect("lock").home = "/calendars/user/".into();
+    let found = discover_theirs(&theirs, "/")
+        .await
+        .expect("discovery with a relative home");
+    assert_eq!(found.theirs.len(), 2, "{:?}", found.theirs);
+}
+
+#[tokio::test]
+async fn a_server_without_principals_is_still_listed_from_the_address_itself() {
+    // Radicale-style: no well-known address, no principal; the address is the home (the Collections fallback)
+    let theirs = serve(&[("/dav/cal/t1/", "T1"), ("/dav/cal/t2/", "T2")]).await;
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.no_wellknown = true;
+        st.no_principal = true;
+    }
+    let found = discover_theirs(&theirs, HOME)
+        .await
+        .expect("discovery by the fallback");
+    assert_eq!(found.theirs.len(), 2, "{:?}", found.theirs);
 }
 
 #[tokio::test]
