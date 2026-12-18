@@ -15,6 +15,7 @@ use call::slots::g::{ConnectionState, Direction, Origin, PairState};
 use crate::decl::{Declaration, ExternalDecl, slug};
 use crate::engine::{DiscCal, Discovered};
 use crate::record::{CalRow, ConnRow, NewConnection, NewPair, PairRow, Record, Res};
+use crate::vengine::norm_href;
 
 /// What `apply` did.
 #[derive(Debug, Default)]
@@ -121,6 +122,12 @@ fn base_name(href: &str) -> String {
         .to_owned()
 }
 
+/// Whether a calendar address lies under the person's calendar home, without the spelling of the percent
+/// escapes (`norm_href` drops the trailing slash, so it is put back: `/a/x` is not under `/a/xy/`).
+fn in_home(href: &str, home: &str) -> bool {
+    format!("{}/", norm_href(href)).starts_with(&format!("{}/", norm_href(home)))
+}
+
 /// `home` is the absolute path of the person's calendar home on our server.
 pub async fn reconcile(
     rec: &Record,
@@ -134,7 +141,8 @@ pub async fn reconcile(
 
     // ours: every calendar our server holds that holds events
     for c in &seen.ours {
-        let kind = if c.href.starts_with(home) {
+        // the server may spell an @ as %40 or not; the home is built by us, the hrefs come from the server
+        let kind = if in_home(&c.href, home) {
             "own"
         } else {
             "shared"

@@ -440,3 +440,68 @@ async fn the_database_connection_uses_tls_and_trusts_only_the_given_ca() {
     let empty = tempfile::NamedTempFile::new().expect("file");
     assert!(Record::connect(&addr, Some(empty.path())).is_err());
 }
+
+#[tokio::test]
+async fn a_calendar_in_the_persons_home_is_own_whichever_way_the_at_sign_is_spelled() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_home").await;
+    let alice = rec.person("alice").await.expect("person");
+    let conn = rec
+        .insert_connection(&NewConnection {
+            person: &alice,
+            provider: Provider::Caldav,
+            login: "a",
+            credential: None,
+            url: Some("https://x/"),
+            key: None,
+            state_by: "test",
+            pairs: &[],
+        })
+        .await
+        .expect("connection");
+    // the server lists a literal @, the home is built with %40 (and the other way round); another
+    // account's home is shared, spelled either way
+    for (i, (home, mine, others)) in [
+        (
+            "/dav/cal/alice%40corbet.ch/",
+            "/dav/cal/alice@corbet.ch/default/",
+            "/dav/cal/bob@corbet.ch/team/",
+        ),
+        (
+            "/dav/cal/alice@corbet.ch/",
+            "/dav/cal/alice%40corbet.ch/default/",
+            "/dav/cal/bob%40corbet.ch/team/",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // a home whose name only starts like ours is another home
+        let near = format!("{}x/near/", home.trim_end_matches('/'));
+        let seen = Discovered {
+            ours: vec![
+                cal(mine, "default"),
+                cal(others, "team"),
+                cal(&near, "near"),
+            ],
+            theirs: vec![],
+        };
+        reconcile(&rec, &conn, None, home, &seen)
+            .await
+            .expect("reconcile");
+        let ours = rec.our_calendars(&alice).await.expect("calendars");
+        let kind = |url: &str| {
+            ours.iter()
+                .find(|c| c.url == url)
+                .unwrap_or_else(|| panic!("calendar {url}"))
+                .kind
+                .clone()
+        };
+        assert_eq!(kind(mine), "own", "case {i}: {home} holds {mine}");
+        assert_eq!(
+            kind(others),
+            "shared",
+            "case {i}: {home} does not hold {others}"
+        );
+    }
+}
