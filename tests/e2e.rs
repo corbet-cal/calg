@@ -1091,6 +1091,16 @@ async fn an_idle_run_costs_a_handful_of_requests() {
         "an idle run is cheap: {} requests",
         idle.requests
     );
+    // the run after it: the sync tokens kept in the status file say nothing changed, so no item is fetched
+    let quiet = engine.execute(&run, &gate).await.expect("quiet");
+    assert!(quiet.pairs[0].done.is_empty(), "nothing to do");
+    eprintln!("quiet run: {} requests for 20 events", quiet.requests);
+    assert!(
+        quiet.requests <= idle.requests,
+        "a quiet run is no dearer than the idle run before it: {} vs {}",
+        quiet.requests,
+        idle.requests
+    );
 }
 
 /// S5: discovery lists the collections that can hold events; a reminders list (VTODO only) is left out, on both

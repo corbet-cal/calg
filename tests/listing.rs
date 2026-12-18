@@ -56,6 +56,13 @@ struct Store {
     no_principal: bool,
     /// the calendar home (default `HOME`)
     home: String,
+    /// the server answers `DAV:sync-collection` (RFC 6578) and keeps the changes behind its tokens
+    sync_collection: bool,
+    /// a revision counter and every change under it: (revision, calendar address, file, deleted)
+    rev: u64,
+    changes: Vec<(u64, String, String, bool)>,
+    /// the kind of every read: "LIST path" (Depth 1), "SYNC path" (sync-collection), "MULTIGET path"
+    reads: Vec<String>,
     /// the authority of an absolute calendar home set (default: the host the request came to)
     home_host: Option<String>,
 }
@@ -102,9 +109,52 @@ impl Fake {
             .expect("the calendar")
             .1;
         c.items.insert(file.to_owned(), (etag, text.to_owned()));
+        let href = st
+            .cals
+            .iter()
+            .find(|(h, _)| norm_href(h) == want)
+            .map(|(h, _)| h.clone())
+            .expect("the calendar");
+        st.rev += 1;
+        let rev = st.rev;
+        st.changes.push((rev, href, file.to_owned(), false));
+    }
+    fn remove(&self, cal: &str, file: &str) {
+        let want = norm_href(cal);
+        let mut st = self.state.lock().expect("lock");
+        let href = st
+            .cals
+            .iter()
+            .find(|(h, _)| norm_href(h) == want)
+            .map(|(h, _)| h.clone())
+            .expect("the calendar");
+        st.cals
+            .iter_mut()
+            .find(|(h, _)| norm_href(h) == want)
+            .expect("the calendar")
+            .1
+            .items
+            .remove(file);
+        st.rev += 1;
+        let rev = st.rev;
+        st.changes.push((rev, href, file.to_owned(), true));
+    }
+    /// The reads of one kind in the log (`LIST`, `SYNC`, `MULTIGET`), under the calendar `cal`.
+    fn reads(&self, kind: &str, cal: &str) -> usize {
+        let want = norm_href(cal);
+        self.state
+            .lock()
+            .expect("lock")
+            .reads
+            .iter()
+            .filter_map(|l| l.strip_prefix(&format!("{kind} ")))
+            .filter(|p| norm_href(p) == want)
+            .count()
     }
     fn clear_log(&self) {
-        self.state.lock().expect("lock").log.clear();
+        let mut st = self.state.lock().expect("lock");
+        st.log.clear();
+        st.reads.clear();
     }
     fn access(&self, start: Start, path: &str) -> Access {
         Access {
@@ -165,7 +215,20 @@ async fn handle(
         .unwrap_or("0")
         .to_owned();
     if method == Method::OPTIONS {
-        return ([("DAV", "1, 2, calendar-access")], "").into_response();
+        let dav = if st.sync_collection {
+            "1, 2, calendar-access, sync-collection"
+        } else {
+            "1, 2, calendar-access"
+        };
+        return ([("DAV", dav)], "").into_response();
+    }
+    // what kind of read this is, for the tests that count them
+    if body.contains("sync-collection") {
+        st.reads.push(format!("SYNC {path}"));
+    } else if method.as_str() == "PROPFIND" && depth == "1" {
+        st.reads.push(format!("LIST {path}"));
+    } else if method.as_str() == "REPORT" {
+        st.reads.push(format!("MULTIGET {path}"));
     }
     // the provider's way in: the well-known address, the principal and its home set
     if method == Method::GET && path == "/.well-known/caldav" {
@@ -261,6 +324,45 @@ async fn handle(
             }
             multistatus(&r)
         }
+        "REPORT" if st.sync_collection && body.contains("sync-collection") => {
+            let since = body
+                .split_once("tok-")
+                .map(|(_, t)| {
+                    t.chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                })
+                .and_then(|n| n.parse::<u64>().ok());
+            let mut r = String::new();
+            match since {
+                None => {
+                    for (name, (etag, _)) in &st.cals[i].1.items {
+                        r.push_str(&format!(
+                            "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                        ));
+                    }
+                }
+                Some(n) => {
+                    let mut seen: Vec<&str> = Vec::new();
+                    for (rev, h, name, _) in st.changes.iter().rev() {
+                        if *rev <= n || *h != cal_href || seen.contains(&name.as_str()) {
+                            continue;
+                        }
+                        seen.push(name);
+                        match st.cals[i].1.items.get(name) {
+                            Some((etag, _)) => r.push_str(&format!(
+                                "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                            )),
+                            None => r.push_str(&format!(
+                                "<D:response><D:href>{cal_href}{name}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
+                            )),
+                        }
+                    }
+                }
+            }
+            r.push_str(&format!("<D:sync-token>tok-{}</D:sync-token>", st.rev));
+            multistatus(&r)
+        }
         "REPORT" => {
             let mut r = String::new();
             for h in hrefs(&body) {
@@ -285,6 +387,10 @@ async fn handle(
             st.etags += 1;
             let etag = format!("\"e{}\"", st.etags);
             let created = !st.cals[i].1.items.contains_key(&file);
+            st.rev += 1;
+            let rev = st.rev;
+            st.changes
+                .push((rev, cal_href.clone(), file.clone(), false));
             st.cals[i].1.items.insert(
                 file,
                 (
@@ -304,6 +410,9 @@ async fn handle(
                 .into_response()
         }
         "DELETE" => {
+            st.rev += 1;
+            let rev = st.rev;
+            st.changes.push((rev, cal_href.clone(), file.clone(), true));
             st.cals[i].1.items.remove(&file);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -841,4 +950,158 @@ fn a_listing_logs_one_line_for_a_shared_last_segment_and_none_otherwise() {
     );
     let plain = stderr_lines_of_child("plain");
     assert!(plain.is_empty(), "{plain:?}");
+}
+
+// ---- sync-collection: a run reads what changed, not the whole calendar ----------------------------------
+
+const O1: &str = "/dav/cal/o1/";
+const T1: &str = "/dav/cal/t1/";
+
+/// Two servers that keep the changes behind sync tokens (RFC 6578), one calendar on each.
+async fn two_servers_with_tokens() -> (Fake, Fake) {
+    let ours = serve(&[(O1, "O1")]).await;
+    let theirs = serve(&[(T1, "T1")]).await;
+    ours.state.lock().expect("lock").sync_collection = true;
+    theirs.state.lock().expect("lock").sync_collection = true;
+    (ours, theirs)
+}
+
+fn run_of(ours: &Fake, theirs: &Fake, pair: PairId, expect_base: bool) -> Run {
+    let ep = Endpoints {
+        ours: ours.access(Start::Home, HOME),
+        theirs: theirs.access(Start::Home, HOME),
+    };
+    pair_run(O1, T1, ep, expect_base, pair)
+}
+
+/// The full listings (Depth 1 PROPFIND) and the sync-collection reports of the calendars of both servers.
+fn reads(ours: &Fake, theirs: &Fake) -> (usize, usize) {
+    (
+        ours.reads("LIST", O1) + theirs.reads("LIST", T1),
+        ours.reads("SYNC", O1) + theirs.reads("SYNC", T1),
+    )
+}
+
+#[tokio::test]
+async fn a_quiet_run_asks_what_changed_and_lists_nothing() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    for i in 0..20 {
+        theirs.put(T1, &format!("e{i}.ics"), &ics(&format!("e{i}"), "Event"));
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+
+    let first = engine
+        .execute(&run_of(&ours, &theirs, pair, false), &gate)
+        .await
+        .expect("first run");
+    assert!(matches!(first.pairs[0].outcome, Outcome::Done));
+    assert_eq!(ours.events(O1).len(), 20, "the first run copies everything");
+
+    // the second run still sees what its own writes changed (the tokens were taken before them); the third
+    // is quiet. Neither reads a full listing, and each asks both servers what changed.
+    let mut quiet = 0;
+    for n in 2..=3 {
+        ours.clear_log();
+        theirs.clear_log();
+        let r = engine
+            .execute(&run_of(&ours, &theirs, pair, true), &gate)
+            .await
+            .expect("run");
+        assert!(r.pairs[0].done.is_empty(), "run {n}: nothing to do");
+        let (lists, syncs) = reads(&ours, &theirs);
+        assert_eq!(lists, 0, "run {n}: no full listing");
+        assert_eq!(syncs, 2, "run {n}: one sync-collection per side");
+        if n == 3 {
+            // the tokens of run 2 were kept in the status file: nothing is fetched again
+            assert_eq!(
+                ours.reads("MULTIGET", O1) + theirs.reads("MULTIGET", T1),
+                0,
+                "run 3: no item is fetched, the stored tokens say nothing changed"
+            );
+        }
+        eprintln!("run {n}: {} requests for 20 events", r.requests);
+        quiet = r.requests;
+    }
+    assert!(quiet <= 12, "a quiet run is cheap: {quiet} requests");
+}
+
+#[tokio::test]
+async fn a_change_on_either_side_between_runs_still_goes_both_ways() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // a new event on their side, a new one on ours, and one removed on their side
+    theirs.put(T1, "e3.ics", &ics("e3", "Three, theirs"));
+    ours.put(O1, "o4.ics", &ics("o4", "Four, ours"));
+    theirs.remove(T1, "e1.ics");
+    ours.clear_log();
+    theirs.clear_log();
+    let r = engine.execute(&go(true), &gate).await.expect("changes");
+    assert!(matches!(r.pairs[0].outcome, Outcome::Done));
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "{:?}",
+        r.pairs[0].done
+    );
+    // the one listing allowed is our own calendar, read to size a removal against the person's limit
+    assert_eq!(theirs.reads("LIST", T1), 0, "no full listing of theirs");
+    assert_eq!(
+        ours.reads("LIST", O1),
+        1,
+        "our calendar is listed once, for the size check of the removal"
+    );
+    let mut mine = ours.events(O1);
+    mine.sort();
+    assert_eq!(
+        mine,
+        ["e2.ics", "e3.ics", "o4.ics"],
+        "ours: e3 arrived, e1 is gone, o4 stays"
+    );
+    let mut theirs_now = theirs.events(T1);
+    theirs_now.sort();
+    assert_eq!(theirs_now.len(), 3, "theirs: o4 arrived: {theirs_now:?}");
+    assert!(
+        theirs_now.contains(&"e3.ics".to_owned()) && !theirs_now.contains(&"e1.ics".to_owned())
+    );
+
+    // and the next run has nothing left to do
+    let r = engine.execute(&go(true), &gate).await.expect("quiet");
+    assert!(r.pairs[0].done.is_empty(), "{:?}", r.pairs[0].done);
+}
+
+#[tokio::test]
+async fn a_server_without_sync_collection_is_still_listed_in_full() {
+    // the fallback: the report is refused, the calendar is listed and compared by etag as before
+    let ours = serve(&[(O1, "O1")]).await;
+    let theirs = serve(&[(T1, "T1")]).await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    engine
+        .execute(&run_of(&ours, &theirs, pair, false), &gate)
+        .await
+        .expect("first");
+    ours.clear_log();
+    theirs.clear_log();
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("second");
+    assert!(r.pairs[0].done.is_empty());
+    assert!(reads(&ours, &theirs).0 >= 2, "the calendars are listed");
+    assert_eq!(ours.events(O1), ["e1.ics"]);
 }

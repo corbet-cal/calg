@@ -1,6 +1,6 @@
 [package]
 name = "calg"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.88"
 description = "Calendar gateway: the sync service of the calendar family (connections, pairs kept the same both ways, preview, stop, traffic) and the Keeper declaration tool"

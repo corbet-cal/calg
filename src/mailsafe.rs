@@ -23,7 +23,8 @@ use async_trait::async_trait;
 use vstorage::{
     CollectionId, ErrorKind, Etag, Href, ItemKind, Result,
     base::{
-        Collection, CreateItemOptions, FetchedItem, FetchedProperty, Item, ItemVersion, Storage,
+        Collection, CollectionChanges, CreateItemOptions, FetchedItem, FetchedProperty, Item,
+        ItemVersion, Storage,
     },
     disco::{DiscoveredCollection, Discovery},
     property::Property,
@@ -249,6 +250,16 @@ impl Storage for Mailsafe {
     }
     async fn list_items(&self, collection_href: &str) -> Result<Vec<ItemVersion>> {
         self.inner.list_items(collection_href).await
+    }
+    /// The collection's changes since a sync token, as the inner storage reports them. Only addresses and a new
+    /// token pass here: the changed items are fetched afterwards through `get_many_items`, which keeps the mail
+    /// rule. Not forwarding it (the trait's default is `Unsupported`) sent every run to a full listing.
+    async fn changed_since(
+        &self,
+        collection: &str,
+        since_state: Option<&str>,
+    ) -> Result<CollectionChanges> {
+        self.inner.changed_since(collection, since_state).await
     }
     async fn get_item(&self, href: &str) -> Result<(Item, Etag)> {
         let (item, etag) = self.inner.get_item(href).await?;
