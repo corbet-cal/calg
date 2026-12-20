@@ -2,7 +2,12 @@
 //! traffic with its stream. Every error is Problem Details. Writes need the session cookie and an `Origin`
 //! header equal to the page's origin (S3). There is no password route.
 
-use std::{collections::HashMap, convert::Infallible, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json, Router,
@@ -22,7 +27,7 @@ use call::id::{ActivityId, CalendarId, ConnectionId, PairId, PersonId, PreviewId
 use call::slots::g::Direction;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::activity::ActRow;
@@ -189,9 +194,59 @@ pub fn router<E: Engine, W: Wiring>(app: App<E, W>) -> Router {
         .route("/api/previews/{id}/execute", post(execute::<E, W>))
         .route("/api/activity", get(activity::<E, W>))
         .route("/api/stream", get(stream_rows::<E, W>))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz::<E, W>))
+        .route("/status", get(status::<E, W>))
         .fallback(get(page_file))
         .with_state(app)
+}
+
+/// Whether the store answers a trivial read, within two seconds.
+async fn store_ok<E: Engine, W: Wiring>(app: &App<E, W>) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), app.svc.record().ping()).await,
+        Ok(Ok(()))
+    )
+}
+
+/// 200 `ok` only when the store answers; otherwise 503 with the one-word reason.
+async fn healthz<E: Engine, W: Wiring>(State(app): State<Shared<E, W>>) -> Response {
+    if store_ok(&app).await {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "store").into_response()
+    }
+}
+
+/// A numbers-only status for monitoring (no login): counts and a timestamp, never names or calendar data. The
+/// only string is `store`. When the store is down the counts are 0 and `last_run_at` is null.
+async fn status<E: Engine, W: Wiring>(State(app): State<Shared<E, W>>) -> Response {
+    let counted =
+        tokio::time::timeout(Duration::from_secs(2), app.svc.record().status_counts()).await;
+    match counted {
+        Ok(Ok((connections, pairs, held_pairs, last_run_at))) => {
+            let last_run_at = last_run_at.and_then(|t| {
+                t.duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs() as i64)
+            });
+            Json(json!({
+                "connections": connections,
+                "pairs": pairs,
+                "held_pairs": held_pairs,
+                "last_run_at": last_run_at,
+                "store": "ok",
+            }))
+            .into_response()
+        }
+        _ => Json(json!({
+            "connections": 0,
+            "pairs": 0,
+            "held_pairs": 0,
+            "last_run_at": Value::Null,
+            "store": "down",
+        }))
+        .into_response(),
+    }
 }
 
 async fn page_file(method: Method, uri: axum::http::Uri) -> Response {

@@ -291,6 +291,44 @@ paths:
             text/event-stream:
               schema: { type: string }
         "401": { $ref: "#/components/responses/Problem" }
+  /healthz:
+    get:
+      summary: Healthy only when the store answers
+      description: |
+        `200` with body `ok` when the record answers a trivial read within two seconds; otherwise
+        `503` with the one-word reason `store`.
+      responses:
+        "200":
+          description: The store answered.
+          content:
+            text/plain:
+              schema: { type: string, example: ok }
+        "503":
+          description: The store did not answer.
+          content:
+            text/plain:
+              schema: { type: string, example: store }
+  /status:
+    get:
+      summary: A numbers-only status for monitoring (no login)
+      description: |
+        Counts and a timestamp only: never names, titles, addresses or calendar data, and the only
+        string field is `store`. When the store is down the counts are 0 and `last_run_at` is null.
+      responses:
+        "200":
+          description: The numbers.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connections, pairs, held_pairs, last_run_at, store]
+                additionalProperties: false
+                properties:
+                  connections: { type: integer }
+                  pairs: { type: integer }
+                  held_pairs: { type: integer, description: "Pairs in a held or stopped state." }
+                  last_run_at: { type: ["integer", "null"], description: "Unix seconds of the newest run that ended (null when none ran)." }
+                  store: { type: string, enum: [ok, down] }
 components:
   securitySchemes:
     session:

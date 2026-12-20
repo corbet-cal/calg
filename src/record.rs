@@ -406,6 +406,31 @@ impl Record {
         self.pool.get().await.map_err(pool_err)
     }
 
+    /// Answers only when the store answers a trivial read.
+    pub async fn ping(&self) -> Res<()> {
+        let c = self.client().await?;
+        c.query_one("SELECT 1", &[]).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The numbers the numbers-only status reports: how many connections and pairs there are, how many pairs
+    /// are held or stopped, and when the newest run ended. `held_pairs` counts both `held` (waiting for the
+    /// person) and `stopped` (out of service, e.g. the status file is gone): neither is live.
+    pub async fn status_counts(&self) -> Res<(i64, i64, i64, Option<SystemTime>)> {
+        let c = self.client().await?;
+        let row = c
+            .query_one(
+                "SELECT (SELECT count(*) FROM connection), \
+                        (SELECT count(*) FROM pair), \
+                        (SELECT count(*) FROM pair WHERE state IN ('held', 'stopped')), \
+                        (SELECT max(last_run_at) FROM connection)",
+                &[],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+    }
+
     /// Runs every migration that has not run yet.
     pub async fn migrate(&self) -> Res<()> {
         let mut c = self.client().await?;
