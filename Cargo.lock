@@ -1756,9 +1756,9 @@ checksum = "a3f0e0a763cf5848c3e924a90c3a4a7640b3756daf6db2b3b3e320ff87bb204e"
 
 [[package]]
 name = "vstorage"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b748b9be2404ed3e7798de0d0d30aed2ffaf65149d3eddf68aac77ac9d95635"
+checksum = "d7d725f4128bc0fa3131cdb78d37e225f5812b940771d0582585b54af2ea860a"
 dependencies = [
  "async-trait",
  "camino",
