@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # the contract (slot g): nouns, ids, refusals. Pinned to a commit of call's main.
-call = { git = "https://git.corbet.ch/corbet-cal/call.git", rev = "778973f2246d48f0e17972c6c6e462dcbe3a1975" }
+call = { git = "https://git.corbet.ch/corbet-cal/call.git", rev = "5adb09c1c11b68b1d0838e5f97ab7bafd20b3c58" }
 # the engine: vstorage (pimsync's core, EUPL-1.2), pinned exactly (pre-1.0)
 vstorage = { version = "=0.13.2", default-features = false }
 async-trait = "0.1"
