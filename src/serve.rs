@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 
-use call::convention::external::External;
-use call::id::PersonId;
+use cal::convention::external::External;
+use cal::id::PersonId;
 
 use crate::auth::{Auth, Oidc};
 use crate::decl::{self, Declaration, ExternalDecl};

@@ -15,13 +15,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use call::change::Change;
-use call::convention::agent::{Context, Refusal};
-use call::convention::envelope::Envelope;
-use call::convention::envelope::{Actor, Cause};
-use call::convention::external::External;
-use call::id::{ActivityId, CalendarId, ConnectionId, PairId, PersonId, PreviewId, RunId};
-use call::slots::g::{
+use cal::change::Change;
+use cal::convention::agent::{Context, Refusal};
+use cal::convention::envelope::Envelope;
+use cal::convention::envelope::{Actor, Cause};
+use cal::convention::external::External;
+use cal::id::{ActivityId, CalendarId, ConnectionId, PairId, PersonId, PreviewId, RunId};
+use cal::slots::g::{
     Activity, Candidate, Connection, ConnectionState, Direction, Flow, Op, Origin, PairState,
     Planned, Preview, Provider,
 };
@@ -50,12 +50,12 @@ pub struct SvcError {
 impl From<Refusal> for SvcError {
     fn from(refusal: Refusal) -> Self {
         let kind = match refusal.code {
-            call::convention::agent::Code::NotAllowed => "not-allowed",
-            call::convention::agent::Code::NeedsApproval => "needs-approval",
-            call::convention::agent::Code::Invalid => "invalid",
-            call::convention::agent::Code::NotFound => "not-found",
-            call::convention::agent::Code::Conflict => "conflict",
-            call::convention::agent::Code::Unavailable => "unavailable",
+            cal::convention::agent::Code::NotAllowed => "not-allowed",
+            cal::convention::agent::Code::NeedsApproval => "needs-approval",
+            cal::convention::agent::Code::Invalid => "invalid",
+            cal::convention::agent::Code::NotFound => "not-found",
+            cal::convention::agent::Code::Conflict => "conflict",
+            cal::convention::agent::Code::Unavailable => "unavailable",
         };
         SvcError {
             refusal,
@@ -381,7 +381,7 @@ fn rule_cx(rule: &str) -> Context {
         actor: Actor::rule(rule),
         cause: Cause::Outside(cause),
         run: None,
-        key: call::convention::agent::IdempotencyKey::new(
+        key: cal::convention::agent::IdempotencyKey::new(
             &RunId::mint().map(|r| r.to_string()).unwrap_or_default(),
         )
         .expect("key"),
@@ -1767,7 +1767,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                         self.inner.settings.interval
                     }
                 },
-                Err(e) if e.refusal.code == call::convention::agent::Code::Conflict => return,
+                Err(e) if e.refusal.code == cal::convention::agent::Code::Conflict => return,
                 Err(_) => {
                     failures += 1;
                     self.inner.settings.interval * failures.min(6)

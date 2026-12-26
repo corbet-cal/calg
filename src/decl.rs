@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use call::slots::g::{Direction, Provider};
+use cal::slots::g::{Direction, Provider};
 use futures_util::StreamExt;
 use inotify::{Inotify, WatchMask};
 use serde::{Deserialize, Deserializer};

@@ -6,17 +6,17 @@ mod pg;
 
 use std::{sync::Arc, time::Duration};
 
+use cal::convention::agent::Context;
+use cal::convention::envelope::{Actor, Cause};
+use cal::convention::external::External;
+use cal::id::{ConnectionId, PairId, PersonId};
+use cal::slots::g::{
+    Candidate, ConnectionState, Direction, Flow, Op, PairState, Planned, Provider,
+};
 use calg::activity::Kind;
 use calg::engine::{EngineError, Fault, Scripted};
 use calg::record::Record;
 use calg::service::{Intent, NoServers, Service, Settings, Wiring};
-use call::convention::agent::Context;
-use call::convention::envelope::{Actor, Cause};
-use call::convention::external::External;
-use call::id::{ConnectionId, PairId, PersonId};
-use call::slots::g::{
-    Candidate, ConnectionState, Direction, Flow, Op, PairState, Planned, Provider,
-};
 
 fn cx(key: &str) -> Context {
     let o = External::new("test", "svc", key).expect("external");
@@ -24,7 +24,7 @@ fn cx(key: &str) -> Context {
         actor: Actor::Outside(o.clone()),
         cause: Cause::Outside(o),
         run: None,
-        key: call::convention::agent::IdempotencyKey::new(key).expect("key"),
+        key: cal::convention::agent::IdempotencyKey::new(key).expect("key"),
     }
 }
 
@@ -343,7 +343,7 @@ async fn the_first_run_needs_a_winner_and_a_stop_voids_the_previews() {
         .execute_preview(&cx("f2"), Some(&person), &prev.id, None)
         .await
         .expect_err("no winner");
-    assert_eq!(e.refusal.code, call::convention::agent::Code::Invalid);
+    assert_eq!(e.refusal.code, cal::convention::agent::Code::Invalid);
     // another person cannot execute it
     let bob = rec.person("bob").await.expect("person");
     let e = svc
@@ -355,7 +355,7 @@ async fn the_first_run_needs_a_winner_and_a_stop_voids_the_previews() {
         )
         .await
         .expect_err("not bob's");
-    assert_eq!(e.refusal.code, call::convention::agent::Code::NotFound);
+    assert_eq!(e.refusal.code, cal::convention::agent::Code::NotFound);
     svc.stop(&cx("f4"), Some(&person), &conn.id)
         .await
         .expect("stop");
@@ -368,7 +368,7 @@ async fn the_first_run_needs_a_winner_and_a_stop_voids_the_previews() {
         )
         .await
         .expect_err("voided");
-    assert_eq!(e.refusal.code, call::convention::agent::Code::NotFound);
+    assert_eq!(e.refusal.code, cal::convention::agent::Code::NotFound);
     assert_eq!(
         svc.connections(&person).await.expect("conns")[0].state,
         ConnectionState::Stopped

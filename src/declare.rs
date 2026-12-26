@@ -8,9 +8,9 @@
 //! pair is locked and carries its `why`; a declared "never" is a pair `off`.
 //! Nothing here deletes anything.
 
-use call::convention::external::External;
-use call::id::{ConnectionId, PairId, PersonId};
-use call::slots::g::{ConnectionState, Direction, Origin, PairState};
+use cal::convention::external::External;
+use cal::id::{ConnectionId, PairId, PersonId};
+use cal::slots::g::{ConnectionState, Direction, Origin, PairState};
 
 use crate::decl::{Declaration, ExternalDecl, slug};
 use crate::engine::{DiscCal, Discovered};

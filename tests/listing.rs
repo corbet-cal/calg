@@ -17,13 +17,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use cal::id::{ConnectionId, PairId};
+use cal::slots::g::{Flow, Op};
 use calg::engine::{
     Access, Decision, Endpoints, Engine, Gate, Outcome, PairPlan, PairRun, Run, Secret, Start,
     Winner,
 };
 use calg::vengine::{VEngine, norm_href};
-use call::id::{ConnectionId, PairId};
-use call::slots::g::{Flow, Op};
 
 // ---- the fake server ------------------------------------------------------------------------------------
 

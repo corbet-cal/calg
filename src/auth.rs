@@ -21,7 +21,7 @@ use std::{
 
 use crate::record::Record;
 
-use call::id::PersonId;
+use cal::id::PersonId;
 use sha2::{Digest, Sha256};
 
 use crate::{b64, jwt};

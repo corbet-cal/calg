@@ -20,11 +20,11 @@ use axum::{
     },
     routing::{get, post, put},
 };
-use call::convention::agent::{Code, Context, IdempotencyKey};
-use call::convention::envelope::{Actor, Cause};
-use call::convention::external::External;
-use call::id::{ActivityId, CalendarId, ConnectionId, PairId, PersonId, PreviewId};
-use call::slots::g::Direction;
+use cal::convention::agent::{Code, Context, IdempotencyKey};
+use cal::convention::envelope::{Actor, Cause};
+use cal::convention::external::External;
+use cal::id::{ActivityId, CalendarId, ConnectionId, PairId, PersonId, PreviewId};
+use cal::slots::g::Direction;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,19 +97,19 @@ impl From<SvcError> for Problem {
     }
 }
 
-impl From<call::convention::agent::Refusal> for Problem {
-    fn from(e: call::convention::agent::Refusal) -> Self {
+impl From<cal::convention::agent::Refusal> for Problem {
+    fn from(e: cal::convention::agent::Refusal) -> Self {
         Problem(e.into())
     }
 }
 
 fn problem(kind: &'static str, code: Code, detail: &str) -> Problem {
     let refusal = match code {
-        Code::NotAllowed => call::convention::agent::Refusal::not_allowed(detail),
-        Code::Invalid => call::convention::agent::Refusal::invalid(detail),
-        Code::NotFound => call::convention::agent::Refusal::not_found(detail),
-        Code::Conflict => call::convention::agent::Refusal::conflict(detail),
-        _ => call::convention::agent::Refusal::unavailable(detail),
+        Code::NotAllowed => cal::convention::agent::Refusal::not_allowed(detail),
+        Code::Invalid => cal::convention::agent::Refusal::invalid(detail),
+        Code::NotFound => cal::convention::agent::Refusal::not_found(detail),
+        Code::Conflict => cal::convention::agent::Refusal::conflict(detail),
+        _ => cal::convention::agent::Refusal::unavailable(detail),
     };
     Problem(SvcError {
         refusal,
@@ -172,8 +172,8 @@ fn cx_of(s: &Session) -> Context {
     }
 }
 
-fn id<K>(s: &str) -> Result<call::convention::id::Id<K>, Problem> {
-    call::convention::id::Id::<K>::parse(s)
+fn id<K>(s: &str) -> Result<cal::convention::id::Id<K>, Problem> {
+    cal::convention::id::Id::<K>::parse(s)
         .map_err(|_| problem("invalid", Code::Invalid, "that is not an id"))
 }
 

@@ -7,11 +7,11 @@
 
 use std::time::SystemTime;
 
-use call::convention::agent::Refusal;
-use call::convention::external::External;
-use call::convention::id::AnyId;
-use call::id::{CalendarId, ConnectionId, PairId, PersonId, PreviewId};
-use call::slots::g::{Connection, ConnectionState, Direction, Origin, Pair, PairState, Provider};
+use cal::convention::agent::Refusal;
+use cal::convention::external::External;
+use cal::convention::id::AnyId;
+use cal::id::{CalendarId, ConnectionId, PairId, PersonId, PreviewId};
+use cal::slots::g::{Connection, ConnectionState, Direction, Origin, Pair, PairState, Provider};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_postgres::{
@@ -66,7 +66,7 @@ impl<'a> FromSql<'a> for Pid {
 }
 
 /// A plain id of one kind as a database parameter.
-pub fn pid<K>(id: call::convention::id::Id<K>) -> Pid {
+pub fn pid<K>(id: cal::convention::id::Id<K>) -> Pid {
     Pid(id.any())
 }
 

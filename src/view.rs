@@ -2,8 +2,8 @@
 
 use std::time::SystemTime;
 
-use call::id::{ActivityId, CalendarId, ConnectionId, PairId, PreviewId};
-use call::slots::g::{Flow, Op, Planned};
+use cal::id::{ActivityId, CalendarId, ConnectionId, PairId, PreviewId};
+use cal::slots::g::{Flow, Op, Planned};
 use serde::Serialize;
 
 use crate::activity::{ActRow, Counts, rfc3339};

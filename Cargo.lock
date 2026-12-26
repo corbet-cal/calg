@@ -193,13 +193,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cal"
+version = "0.4.0"
+source = "git+https://git.corbet.ch/corbet-cal/cal.git?rev=c4a02b4669cfac0814a60ce465fd14e83c1383e3#c4a02b4669cfac0814a60ce465fd14e83c1383e3"
+dependencies = [
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "calg"
 version = "0.3.6"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "call",
+ "cal",
  "clap",
  "deadpool-postgres",
  "futures-util",
@@ -224,16 +234,6 @@ dependencies = [
  "tower-service",
  "ureq",
  "vstorage",
-]
-
-[[package]]
-name = "call"
-version = "0.3.0"
-source = "git+https://git.corbet.ch/corbet-cal/call.git?rev=5adb09c1c11b68b1d0838e5f97ab7bafd20b3c58#5adb09c1c11b68b1d0838e5f97ab7bafd20b3c58"
-dependencies = [
- "getrandom 0.4.4",
- "serde",
- "serde_json",
 ]
 
 [[package]]

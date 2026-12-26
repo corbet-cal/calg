@@ -25,8 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use call::convention::agent::Refusal;
-use call::id::PersonId;
+use cal::convention::agent::Refusal;
+use cal::id::PersonId;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 
 use crate::auth::{Auth, RefreshError, Tokens};

@@ -7,10 +7,10 @@ mod world;
 
 use std::sync::{Arc, atomic::AtomicBool};
 
+use cal::id::{ConnectionId, PairId};
+use cal::slots::g::{Flow, Op};
 use calg::engine::{Decision, Engine, Gate, Outcome, PairPlan, PairRun, Run, Winner};
 use calg::vengine::VEngine;
-use call::id::{ConnectionId, PairId};
-use call::slots::g::{Flow, Op};
 use world::{Server, ics};
 
 /// A gate that lets everything through (the service's gate is tested with the service).
@@ -270,15 +270,15 @@ async fn the_mail_rule_no_mail_leaves_by_sync_in_any_of_the_seven_cases() {
 
 use std::time::Duration;
 
+use cal::convention::agent::Context;
+use cal::convention::envelope::{Actor, Cause};
+use cal::convention::external::External;
+use cal::slots::g::{Candidate, ConnectionState, PairState, Provider};
 use calg::auth::{Auth, Oidc, Tokens};
 use calg::engine::Endpoints;
 use calg::grants::{Grants, PersonBearer};
 use calg::record::{ConnRow, Record};
 use calg::service::{Service, Settings, Wiring};
-use call::convention::agent::Context;
-use call::convention::envelope::{Actor, Cause};
-use call::convention::external::External;
-use call::slots::g::{Candidate, ConnectionState, PairState, Provider};
 
 /// The wiring of the real service: our side with the person's own sign-in (the kept refresh token, renewed by
 /// `grants`), the outside side with its app password, as `calg serve` makes them.
@@ -305,10 +305,10 @@ impl Wiring for E2eWiring {
             theirs: Server::theirs().access(),
         })
     }
-    async fn signin(&self, person: &call::id::PersonId) -> Option<String> {
+    async fn signin(&self, person: &cal::id::PersonId) -> Option<String> {
         self.grants.needs_signin(person).await
     }
-    fn push_source(&self, person: &call::id::PersonId) -> Option<calg::push::PushSource> {
+    fn push_source(&self, person: &cal::id::PersonId) -> Option<calg::push::PushSource> {
         // our server's JMAP session, with the same sign-in as its calendars
         let base = Server::ours().base;
         let (scheme, rest) = base.split_once("://")?;
@@ -334,14 +334,14 @@ fn cx(key: &str) -> Context {
         actor: Actor::Outside(o.clone()),
         cause: Cause::Outside(o),
         run: None,
-        key: call::convention::agent::IdempotencyKey::new(key).expect("key"),
+        key: cal::convention::agent::IdempotencyKey::new(key).expect("key"),
     }
 }
 
 struct Svc {
     svc: Service<VEngine, E2eWiring>,
     rec: Record,
-    person: call::id::PersonId,
+    person: cal::id::PersonId,
     grants: Arc<Grants>,
     status: tempfile::TempDir,
     _keys: tempfile::TempDir,
@@ -416,7 +416,7 @@ async fn svc_settings(db: &str, margin: Duration, settings: Settings) -> Svc {
 }
 
 /// What a finished sign-in at the identity provider leaves: tokens, and the refresh token kept.
-async fn sign_in(grants: &Grants, person: &call::id::PersonId) {
+async fn sign_in(grants: &Grants, person: &cal::id::PersonId) {
     let (access, refresh) = world::oidc().idp.issue(world::CLIENT, world::SCOPE);
     grants
         .keep(
@@ -452,7 +452,7 @@ impl Svc {
         }
     }
 
-    async fn propose(&self, key: &str, cands: Vec<Candidate>) -> call::slots::g::Connection {
+    async fn propose(&self, key: &str, cands: Vec<Candidate>) -> cal::slots::g::Connection {
         self.svc
             .propose(
                 &cx(key),

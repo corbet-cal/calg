@@ -1,11 +1,11 @@
 //! The contract's gateway slot (`g`), implemented by the service. The contract carries no winner for the first
 //! run, so a call through this trait lets our side win conflicts; the page names the winner.
 
-use call::Result;
-use call::convention::agent::Context;
-use call::convention::external::External;
-use call::id::{ActivityId, ConnectionId, PairId, PersonId, PreviewId};
-use call::slots::g::{
+use cal::Result;
+use cal::convention::agent::Context;
+use cal::convention::external::External;
+use cal::id::{ActivityId, ConnectionId, PairId, PersonId, PreviewId};
+use cal::slots::g::{
     Activity, Candidate, Connection, Direction, Gateway, Limit, Pair, Preview, Provider,
 };
 

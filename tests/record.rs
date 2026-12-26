@@ -1,12 +1,12 @@
 //! The record and the declaration into it (row B2.2): migrations, ids, uniqueness, declared pairs.
 mod pg;
 
+use cal::convention::external::External;
+use cal::slots::g::{ConnectionState, Direction, Origin, PairState, Provider};
 use calg::decl::Declaration;
 use calg::declare::{self, Places, reconcile};
 use calg::engine::{DiscCal, Discovered};
 use calg::record::{NewConnection, NewPair};
-use call::convention::external::External;
-use call::slots::g::{ConnectionState, Direction, Origin, PairState, Provider};
 
 struct P;
 impl Places for P {
@@ -28,7 +28,7 @@ const DECL: &str = r#"{ "people": { "alice": {
     } } } } }"#;
 
 fn nc<'a>(
-    person: &'a call::id::PersonId,
+    person: &'a cal::id::PersonId,
     login: &'a str,
     pairs: &'a [NewPair],
 ) -> NewConnection<'a> {
@@ -350,12 +350,12 @@ async fn the_rules_of_the_record_hold_in_the_database_itself() {
         .insert_connection(&nc(&alice, "x", &[]))
         .await
         .expect_err("same person, provider, login");
-    assert_eq!(dup.code, call::Code::Conflict);
+    assert_eq!(dup.code, cal::Code::Conflict);
     let other_owner = rec
         .insert_connection(&nc(&alice, "y", &[mk(cb.id, "t2")]))
         .await
         .expect_err("a calendar of bob's");
-    assert_eq!(other_owner.code, call::Code::Invalid);
+    assert_eq!(other_owner.code, cal::Code::Invalid);
     assert!(
         rec.connection_by_login(&alice, Provider::Caldav, "y")
             .await
@@ -367,7 +367,7 @@ async fn the_rules_of_the_record_hold_in_the_database_itself() {
         .insert_pair(&alice, &conn.id, &mk(ca.id, "t3"))
         .await
         .expect_err("unique (connection, ours)");
-    assert_eq!(twice.code, call::Code::Conflict);
+    assert_eq!(twice.code, cal::Code::Conflict);
     // the idempotency store: same key and input answers the same, other input is a conflict
     rec.remember("op", "k1", &1, &"answer")
         .await
@@ -384,7 +384,7 @@ async fn the_rules_of_the_record_hold_in_the_database_itself() {
             .await
             .expect_err("other input")
             .code,
-        call::Code::Conflict
+        cal::Code::Conflict
     );
     assert!(
         rec.replay::<String>("op", "k2", &1)

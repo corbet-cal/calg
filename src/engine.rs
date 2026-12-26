@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 
-use call::id::{ConnectionId, PairId};
-use call::slots::g::{Op, Planned};
+use cal::id::{ConnectionId, PairId};
+use cal::slots::g::{Op, Planned};
 use serde::{Deserialize, Serialize};
 
 /// A secret that never prints.

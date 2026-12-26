@@ -10,16 +10,16 @@ use std::{
     time::Duration,
 };
 
+use cal::convention::agent::Context;
+use cal::convention::envelope::{Actor, Cause};
+use cal::convention::external::External;
+use cal::slots::g::{Candidate, Flow, Op, Planned, Provider};
 use calg::auth::{Auth, Oidc};
 use calg::engine::Scripted;
 use calg::grants::Grants;
 use calg::http::{self, App};
 use calg::record::Record;
 use calg::service::{EndpointError, NoServers, Service, Settings, Wiring};
-use call::convention::agent::Context;
-use call::convention::envelope::{Actor, Cause};
-use call::convention::external::External;
-use call::slots::g::{Candidate, Flow, Op, Planned, Provider};
 use serde_json::{Value, json};
 
 fn cx(key: &str) -> Context {
@@ -28,7 +28,7 @@ fn cx(key: &str) -> Context {
         actor: Actor::Outside(o.clone()),
         cause: Cause::Outside(o),
         run: None,
-        key: call::convention::agent::IdempotencyKey::new(key).expect("key"),
+        key: cal::convention::agent::IdempotencyKey::new(key).expect("key"),
     }
 }
 
@@ -113,7 +113,7 @@ impl Wiring for WithGrants {
     ) -> Result<calg::engine::Endpoints, EndpointError> {
         NoServers.endpoints(person, conn).await
     }
-    async fn signin(&self, person: &call::id::PersonId) -> Option<String> {
+    async fn signin(&self, person: &cal::id::PersonId) -> Option<String> {
         self.0.needs_signin(person).await
     }
     fn home(&self, person: &str) -> String {
@@ -243,11 +243,11 @@ fn plan(pair: &str, uid: &str, flow: Flow, op: Op, title: &str) -> Planned {
 }
 
 trait ParsePair {
-    fn parse_pair(&self) -> call::id::PairId;
+    fn parse_pair(&self) -> cal::id::PairId;
 }
 impl ParsePair for str {
-    fn parse_pair(&self) -> call::id::PairId {
-        call::id::PairId::parse(self).expect("pair id")
+    fn parse_pair(&self) -> cal::id::PairId {
+        cal::id::PairId::parse(self).expect("pair id")
     }
 }
 
@@ -485,7 +485,7 @@ async fn sign_in_session_origin_and_the_whole_walk_through_a_first_run() {
         format!(
             "{}/api/connections/{}/stop",
             w.base,
-            call::id::ConnectionId::mint().expect("id")
+            cal::id::ConnectionId::mint().expect("id")
         ),
         h(&cookie, &w.base),
         None,
@@ -548,9 +548,9 @@ async fn ticks_the_declared_lock_review_and_the_stream_with_replay() {
                 ours: id_of("b"),
                 theirs: External::new("caldav", "calendar", "/t/b/").expect("ext"),
                 theirs_name: "b".into(),
-                direction: call::slots::g::Direction::Both,
-                origin: call::slots::g::Origin::Declared,
-                state: call::slots::g::PairState::Proposed,
+                direction: cal::slots::g::Direction::Both,
+                origin: cal::slots::g::Origin::Declared,
+                state: cal::slots::g::PairState::Proposed,
                 why: Some("the owner declared it".into()),
             },
         )

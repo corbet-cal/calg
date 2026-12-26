@@ -1,4 +1,4 @@
-//! The contract's own test of the gateway slot (`call::contract::gateway`), run against the real service on a
+//! The contract's own test of the gateway slot (`cal::contract::gateway`), run against the real service on a
 //! real PostgreSQL. Two parts are stand-ins and say so: the central calendar (`CalendarStore`) is the contract
 //! crate's in-memory implementation, with every calendar it makes also entered into calg's record under the
 //! same id; and the engine is the scripted one (the vstorage engine is tested against real servers in
@@ -8,25 +8,23 @@ mod pg;
 
 use std::sync::Arc;
 
-use calg::engine::Scripted;
-use calg::record::{NewPair, Record};
-use calg::service::{NoServers, Service, Settings};
-use call::contract::{self, Seed, TypeSeed};
-use call::convention::agent::Context;
-use call::convention::envelope::Envelope;
-use call::convention::external::External;
-use call::convention::time::Instant;
-use call::id::{
-    ActivityId, CalendarEventId, CalendarId, ConnectionId, PairId, PersonId, PreviewId,
-};
-use call::memory::Memory;
-use call::noun::{Calendar, CalendarEvent, MeetingType, NewEvent};
-use call::slots::g::{
+use cal::contract::{self, Seed, TypeSeed};
+use cal::convention::agent::Context;
+use cal::convention::envelope::Envelope;
+use cal::convention::external::External;
+use cal::convention::time::Instant;
+use cal::id::{ActivityId, CalendarEventId, CalendarId, ConnectionId, PairId, PersonId, PreviewId};
+use cal::memory::Memory;
+use cal::noun::{Calendar, CalendarEvent, MeetingType, NewEvent};
+use cal::slots::g::{
     Activity, Candidate, Connection, Direction, Gateway, Limit, Origin, Pair, PairState, Planned,
     Preview, Provider,
 };
-use call::store::CalendarStore;
-use call::time::Span;
+use cal::store::CalendarStore;
+use cal::time::Span;
+use calg::engine::Scripted;
+use calg::record::{NewPair, Record};
+use calg::service::{NoServers, Service, Settings};
 
 struct Harness {
     svc: Service<Arc<Scripted>, NoServers>,
@@ -41,10 +39,10 @@ fn sync<F: std::future::Future>(f: F) -> F::Output {
 }
 
 impl Gateway for Harness {
-    async fn connections(&self, p: &PersonId) -> call::Result<Vec<Connection>> {
+    async fn connections(&self, p: &PersonId) -> cal::Result<Vec<Connection>> {
         Gateway::connections(&self.svc, p).await
     }
-    async fn pairs(&self, p: &PersonId) -> call::Result<Vec<Pair>> {
+    async fn pairs(&self, p: &PersonId) -> cal::Result<Vec<Pair>> {
         Gateway::pairs(&self.svc, p).await
     }
     async fn propose(
@@ -55,28 +53,28 @@ impl Gateway for Harness {
         l: &str,
         c: Option<External>,
         cand: Vec<Candidate>,
-    ) -> call::Result<Connection> {
+    ) -> cal::Result<Connection> {
         Gateway::propose(&self.svc, cx, p, pr, l, c, cand).await
     }
-    async fn confirm(&self, cx: &Context, c: &ConnectionId) -> call::Result<Preview> {
+    async fn confirm(&self, cx: &Context, c: &ConnectionId) -> cal::Result<Preview> {
         Gateway::confirm(&self.svc, cx, c).await
     }
-    async fn execute(&self, cx: &Context, p: &PreviewId) -> call::Result<Vec<Activity>> {
+    async fn execute(&self, cx: &Context, p: &PreviewId) -> cal::Result<Vec<Activity>> {
         Gateway::execute(&self.svc, cx, p).await
     }
-    async fn stop(&self, cx: &Context, c: &ConnectionId) -> call::Result<Connection> {
+    async fn stop(&self, cx: &Context, c: &ConnectionId) -> cal::Result<Connection> {
         Gateway::stop(&self.svc, cx, c).await
     }
-    async fn stop_all(&self, cx: &Context, p: &PersonId) -> call::Result<Vec<Connection>> {
+    async fn stop_all(&self, cx: &Context, p: &PersonId) -> cal::Result<Vec<Connection>> {
         Gateway::stop_all(&self.svc, cx, p).await
     }
-    async fn resume(&self, cx: &Context, c: &ConnectionId) -> call::Result<Preview> {
+    async fn resume(&self, cx: &Context, c: &ConnectionId) -> cal::Result<Preview> {
         Gateway::resume(&self.svc, cx, c).await
     }
-    async fn tick(&self, cx: &Context, p: &PairId, d: Direction) -> call::Result<Pair> {
+    async fn tick(&self, cx: &Context, p: &PairId, d: Direction) -> cal::Result<Pair> {
         Gateway::tick(&self.svc, cx, p, d).await
     }
-    async fn run(&self, cx: &Context, c: &ConnectionId) -> call::Result<Vec<Activity>> {
+    async fn run(&self, cx: &Context, c: &ConnectionId) -> cal::Result<Vec<Activity>> {
         Gateway::run(&self.svc, cx, c).await
     }
     async fn activity(
@@ -84,19 +82,19 @@ impl Gateway for Harness {
         p: &PersonId,
         a: Option<&ActivityId>,
         l: usize,
-    ) -> call::Result<Vec<Activity>> {
+    ) -> cal::Result<Vec<Activity>> {
         Gateway::activity(&self.svc, p, a, l).await
     }
-    async fn limit(&self, p: &PersonId) -> call::Result<Limit> {
+    async fn limit(&self, p: &PersonId) -> cal::Result<Limit> {
         Gateway::limit(&self.svc, p).await
     }
-    async fn set_limit(&self, cx: &Context, p: &PersonId, l: Limit) -> call::Result<()> {
+    async fn set_limit(&self, cx: &Context, p: &PersonId, l: Limit) -> cal::Result<()> {
         Gateway::set_limit(&self.svc, cx, p, l).await
     }
 }
 
 impl CalendarStore for Harness {
-    async fn calendars(&self, owner: &PersonId) -> call::Result<Vec<Calendar>> {
+    async fn calendars(&self, owner: &PersonId) -> cal::Result<Vec<Calendar>> {
         self.mem.calendars(owner).await
     }
     async fn create_calendar(
@@ -104,7 +102,7 @@ impl CalendarStore for Harness {
         cx: &Context,
         owner: &PersonId,
         name: &str,
-    ) -> call::Result<Calendar> {
+    ) -> cal::Result<Calendar> {
         let c = self.mem.create_calendar(cx, owner, name).await?;
         // the same calendar, with the same id, in calg's record
         self.rec
@@ -119,10 +117,10 @@ impl CalendarStore for Harness {
             .await?;
         Ok(c)
     }
-    async fn event(&self, id: &CalendarEventId) -> call::Result<CalendarEvent> {
+    async fn event(&self, id: &CalendarEventId) -> cal::Result<CalendarEvent> {
         self.mem.event(id).await
     }
-    async fn events(&self, c: &CalendarId, w: Span) -> call::Result<Vec<CalendarEvent>> {
+    async fn events(&self, c: &CalendarId, w: Span) -> cal::Result<Vec<CalendarEvent>> {
         self.mem.events(c, w).await
     }
     async fn create_event(
@@ -130,13 +128,13 @@ impl CalendarStore for Harness {
         cx: &Context,
         c: &CalendarId,
         n: NewEvent,
-    ) -> call::Result<CalendarEvent> {
+    ) -> cal::Result<CalendarEvent> {
         self.mem.create_event(cx, c, n).await
     }
-    async fn update_event(&self, cx: &Context, e: CalendarEvent) -> call::Result<CalendarEvent> {
+    async fn update_event(&self, cx: &Context, e: CalendarEvent) -> cal::Result<CalendarEvent> {
         self.mem.update_event(cx, e).await
     }
-    async fn delete_event(&self, cx: &Context, id: &CalendarEventId) -> call::Result<()> {
+    async fn delete_event(&self, cx: &Context, id: &CalendarEventId) -> cal::Result<()> {
         self.mem.delete_event(cx, id).await
     }
 }
@@ -165,9 +163,9 @@ impl Seed for Harness {
             let conn = self.rec.connection(connection).await.expect("connection");
             let state = match (direction, conn.state) {
                 (Direction::Off, _) => PairState::Off,
-                (_, call::slots::g::ConnectionState::Proposed) => PairState::Proposed,
-                (_, call::slots::g::ConnectionState::Live) => PairState::Live,
-                (_, call::slots::g::ConnectionState::Stopped) => PairState::Stopped,
+                (_, cal::slots::g::ConnectionState::Proposed) => PairState::Proposed,
+                (_, cal::slots::g::ConnectionState::Live) => PairState::Live,
+                (_, cal::slots::g::ConnectionState::Stopped) => PairState::Stopped,
             };
             self.rec
                 .insert_pair(

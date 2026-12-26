@@ -4,13 +4,13 @@ mod pg;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use cal::convention::external::External;
+use cal::slots::g::{Direction, Origin, PairState, Provider};
 use calg::auth::Auth;
 use calg::engine::Scripted;
 use calg::http::{self, App};
 use calg::record::Record;
 use calg::service::{NoServers, Service, Settings};
-use call::convention::external::External;
-use call::slots::g::{Direction, Origin, PairState, Provider};
 use serde_json::{Value, json};
 
 /// A blocking client, as in `tests/http.rs`.
