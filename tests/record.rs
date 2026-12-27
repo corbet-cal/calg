@@ -505,3 +505,73 @@ async fn a_calendar_in_the_persons_home_is_own_whichever_way_the_at_sign_is_spel
         );
     }
 }
+
+#[tokio::test]
+async fn rollback_before_recheck_migration_is_documented_and_stop_clears_live_recheck_pairs() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_rollback_recheck").await;
+    let alice = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&alice, "work", "/dav/cal/alice/work/", "own", true)
+        .await
+        .expect("cal");
+    let conn = rec
+        .insert_connection(&nc(&alice, "a", &[]))
+        .await
+        .expect("conn");
+    rec.set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+    let pair = rec
+        .insert_pair(
+            &alice,
+            &conn.id,
+            &NewPair {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+                theirs_name: "work".into(),
+                direction: Direction::Both,
+                origin: Origin::Ticked,
+                state: PairState::Live,
+                why: None,
+            },
+        )
+        .await
+        .expect("pair");
+    let c = rec.client().await.expect("client");
+    c.execute(
+        "UPDATE pair SET recheck = true WHERE id = $1",
+        &[&calg::record::pid(pair.id)],
+    )
+    .await
+    .expect("set recheck");
+    let before: i64 = c
+        .query_one(
+            "SELECT count(*) FROM pair WHERE recheck AND state = 'live'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(before, 1);
+
+    rec.stop_connection(&conn.id, "test").await.expect("stop");
+    let after: i64 = c
+        .query_one(
+            "SELECT count(*) FROM pair WHERE recheck AND state = 'live'",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(after, 0, "stop must move live recheck pairs out of live");
+
+    let readme = include_str!("../README.md");
+    assert!(
+        readme.contains("0004_recheck")
+            && readme.to_ascii_lowercase().contains("rolling back")
+            && readme.to_ascii_lowercase().contains("stop every live pair")
+            && readme.contains("recheck"),
+        "README.md must document stopping live pairs with recheck before rolling back"
+    );
+}

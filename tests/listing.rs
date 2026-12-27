@@ -71,6 +71,10 @@ struct Store {
     ctag: bool,
     /// the home listing carries `D:sync-token` of every calendar
     token: bool,
+    /// an entry of a calendar listing returned with this error status instead of its properties
+    fail_list_entry: Option<(String, u16)>,
+    /// a calendar listing (Depth 1 PROPFIND) fails with HTTP 500
+    fail_propfind_cal: bool,
 }
 
 struct Fake {
@@ -333,8 +337,23 @@ async fn handle(
             "<D:response><D:href>{cal_href}</D:href><D:propstat><D:prop><C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         )),
         "PROPFIND" if file.is_empty() => {
+            if st.fail_propfind_cal {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             let mut r = String::new();
             for (name, (etag, _)) in &st.cals[i].1.items {
+                if let Some((bad, code)) = &st.fail_list_entry
+                    && bad == name
+                {
+                    let reason = StatusCode::from_u16(*code)
+                        .ok()
+                        .and_then(|s| s.canonical_reason())
+                        .unwrap_or("Error");
+                    r.push_str(&format!(
+                        "<D:response><D:href>{cal_href}{name}</D:href><D:status>HTTP/1.1 {code} {reason}</D:status></D:response>"
+                    ));
+                    continue;
+                }
                 r.push_str(&format!(
                     "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                 ));
@@ -728,6 +747,7 @@ fn pair_run(
             expect_base,
         }],
         winner: Winner::Ours,
+        allow_empty: false,
     }
 }
 
@@ -1164,6 +1184,219 @@ async fn a_change_over_a_meeting_the_server_schedules_leaves_its_organiser_alone
     );
     let r = engine.execute(&go(true), &gate).await.expect("quiet");
     assert!(r.pairs[0].done.is_empty(), "{:?}", r.pairs[0].done);
+}
+
+#[tokio::test]
+async fn an_incoming_edit_that_removes_a_guest_of_a_server_scheduled_meeting_is_held() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let initial = ics("m2", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:carol@guest.example\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "m2.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    let without_carol = ics("m2", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    theirs.put(T1, "m2.ics", &without_carol);
+    ours.clear_log();
+    let r = engine.execute(&go(true), &gate).await.expect("change");
+    assert!(
+        !ours
+            .state
+            .lock()
+            .expect("lock")
+            .log
+            .iter()
+            .any(|l| l == &format!("PUT {O1}m2.ics")),
+        "a PUT overwrote the server-scheduled meeting after removing a guest"
+    );
+    let stored = ours.state.lock().expect("lock").cals[0].1.items["m2.ics"]
+        .1
+        .clone();
+    assert!(stored.contains("carol@guest.example"), "{stored}");
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.error.is_some()),
+        "expected error reporting held guest removal: {:?}",
+        r.pairs[0].done
+    );
+}
+
+#[tokio::test]
+async fn an_incoming_edit_that_removes_the_organiser_of_a_server_scheduled_meeting_is_held() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let initial = ics("m3", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:carol@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "m3.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    let without_org = ics("m3", "Board").replace(
+        "END:VEVENT",
+        "ATTENDEE:mailto:carol@guest.example\r\nEND:VEVENT",
+    );
+    theirs.put(T1, "m3.ics", &without_org);
+    ours.clear_log();
+    let r = engine.execute(&go(true), &gate).await.expect("change");
+    assert!(
+        !ours
+            .state
+            .lock()
+            .expect("lock")
+            .log
+            .iter()
+            .any(|l| l == &format!("PUT {O1}m3.ics")),
+        "a PUT overwrote the server-scheduled meeting after removing the organiser"
+    );
+    let stored = ours.state.lock().expect("lock").cals[0].1.items["m3.ics"]
+        .1
+        .clone();
+    assert!(
+        stored.contains("ORGANIZER:mailto:alice@example.org"),
+        "{stored}"
+    );
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.error.is_some()),
+        "expected error reporting held organiser removal: {:?}",
+        r.pairs[0].done
+    );
+}
+
+#[tokio::test]
+async fn a_listing_with_a_failed_entry_after_an_expired_token_holds_and_deletes_nothing() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.expired_before = st.rev + 1;
+        st.fail_list_entry = Some(("e2.ics".into(), 403));
+    }
+    let r = engine.execute(&go(true), &gate).await.expect("run");
+    let mut mine = ours.events(O1);
+    mine.sort();
+    assert_eq!(
+        mine,
+        vec!["e1.ics".to_owned(), "e2.ics".to_owned()],
+        "unchanged event was deleted after a 403 entry in the full listing"
+    );
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Blocked(_)),
+        "expected blocked outcome on incomplete listing, got {:?}",
+        r.pairs[0].outcome
+    );
+}
+
+#[tokio::test]
+async fn a_failed_counting_listing_leaves_item_count_unknown_so_removals_hold() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    for i in 0..20 {
+        theirs.put(T1, &format!("e{i}.ics"), &ics(&format!("e{i}"), "Event"));
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    for i in 0..3 {
+        ours.remove(O1, &format!("e{i}.ics"));
+    }
+    theirs.state.lock().expect("lock").fail_propfind_cal = true;
+    let plans = engine.plan(&go(true)).await.expect("plan");
+    assert_eq!(plans[0].their_items, None);
+    // Also verify a partial 403 counting listing leaves `their_items` as `None`.
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.fail_propfind_cal = false;
+        st.fail_list_entry = Some(("e10.ics".into(), 403));
+    }
+    let plans = engine.plan(&go(true)).await.expect("plan with 403 count");
+    assert_eq!(
+        plans[0].their_items, None,
+        "partial 403 listing must not yield a trusted item count"
+    );
+}
+
+#[tokio::test]
+async fn an_emptied_calendar_is_held_on_scheduled_run_and_executes_when_approved() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    theirs.remove(T1, "e1.ics");
+    theirs.remove(T1, "e2.ics");
+    let held = engine.execute(&go(true), &gate).await.expect("scheduled");
+    assert!(
+        matches!(
+            held.pairs[0].outcome,
+            Outcome::Blocked(calg::engine::Block::Emptied(_))
+        ),
+        "expected emptied hold, got {:?}",
+        held.pairs[0].outcome
+    );
+    assert_eq!(ours.events(O1).len(), 2, "nothing removed while unapproved");
+
+    let mut approved = go(true);
+    approved.allow_empty = true;
+    let plans = engine.plan(&approved).await.expect("approved plan");
+    assert!(
+        plans[0].blocked.is_none(),
+        "approved plan stayed blocked: {:?}",
+        plans[0].blocked
+    );
+    assert_eq!(plans[0].ops.len(), 2);
+    let done = engine
+        .execute(&approved, &gate)
+        .await
+        .expect("approved exec");
+    assert!(matches!(done.pairs[0].outcome, Outcome::Done));
+    assert!(
+        ours.events(O1).is_empty(),
+        "approved empty sync removes all"
+    );
+
+    let next = engine.execute(&go(true), &gate).await.expect("after empty");
+    assert!(matches!(next.pairs[0].outcome, Outcome::Done));
 }
 
 #[tokio::test]

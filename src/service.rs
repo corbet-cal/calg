@@ -251,8 +251,25 @@ struct Ctl {
     run: tokio::sync::Mutex<()>,
     current: Mutex<Option<Arc<AtomicBool>>>,
     writing: Mutex<Option<Arc<Writing>>>,
+    tick_lock: tokio::sync::Mutex<()>,
+    tick_gen: Mutex<HashMap<PairId, u64>>,
     kick: Notify,
     task: AtomicBool,
+}
+
+impl Ctl {
+    fn tick_gen(&self, pair: &PairId) -> u64 {
+        self.tick_gen
+            .lock()
+            .expect("lock")
+            .get(pair)
+            .copied()
+            .unwrap_or(0)
+    }
+    fn bump_tick(&self, pair: &PairId) {
+        let mut g = self.tick_gen.lock().expect("lock");
+        *g.entry(*pair).or_insert(0) += 1;
+    }
 }
 
 struct Inner<E, W> {
@@ -309,9 +326,6 @@ struct Writing {
     flag: Arc<AtomicBool>,
     /// The pair whose batch was let through last, and the pairs un-ticked since the run began.
     pairs: Mutex<(Option<PairId>, HashSet<PairId>)>,
-    /// An un-tick of the pair being written ends the run; the other pairs are taken by the next one. Not for a
-    /// preview whose conflicts go to their side: the next run would give them to ours.
-    may_end: bool,
 }
 
 impl Writing {
@@ -319,7 +333,7 @@ impl Writing {
     fn untick(&self, pair: &PairId) -> bool {
         let mut pairs = self.pairs.lock().expect("lock");
         pairs.1.insert(*pair);
-        let end = self.may_end && pairs.0 == Some(*pair);
+        let end = pairs.0 == Some(*pair);
         if end {
             self.flag.store(true, Ordering::SeqCst);
         }
@@ -408,6 +422,11 @@ impl Gate for RunGate {
                     "This would remove {removals} events {place}, more than your limit of {max}, so it waits for you to look."
                 ));
             }
+            if removals > 0 && size.is_none() {
+                return Decision::Hold(format!(
+                    "Could not count the events {place} to check your removal limit, so nothing was removed and it waits for you to look."
+                ));
+            }
             // the percent half applies to a calendar that is big enough for a percent to mean something
             if let Some(size) = size
                 && size >= PERCENT_FROM
@@ -490,6 +509,8 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     run: tokio::sync::Mutex::new(()),
                     current: Mutex::new(None),
                     writing: Mutex::new(None),
+                    tick_lock: tokio::sync::Mutex::new(()),
+                    tick_gen: Mutex::new(HashMap::new()),
                     kick: Notify::new(),
                     task: AtomicBool::new(false),
                 })
@@ -670,6 +691,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         pairs: &[PairRow],
         winner: Winner,
         expect_base: bool,
+        allow_empty: bool,
     ) -> Run {
         Run {
             connection: conn.id,
@@ -685,6 +707,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 })
                 .collect(),
             winner,
+            allow_empty,
         }
     }
 
@@ -756,7 +779,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     .into_iter()
                     .find(|p| p.id == *id)
                     .ok_or_else(|| Refusal::not_found(format!("calendar setup {id}")))?;
-                if p.state != PairState::Held {
+                if p.state != PairState::Held || p.direction != Direction::Both {
                     return Err(
                         Refusal::conflict("Only a paused calendar can be looked at.").into(),
                     );
@@ -776,9 +799,8 @@ impl<E: Engine, W: Wiring> Service<E, W> {
     ) -> Out<(Prev, Vec<PairRow>)> {
         let conn = self.owned(scope, connection).await?;
         let pairs = self.selection(&conn, intent, only).await?;
-        let first_run = conn.last_run_at.is_none() && !pairs.iter().any(|p| p.has_base);
         let endpoints = self.endpoints_of(&conn).await?;
-        let run = self.run_of(&conn, endpoints, &pairs, Winner::Ours, true);
+        let run = self.run_of(&conn, endpoints, &pairs, Winner::Ours, true, true);
         let plans = if pairs.is_empty() {
             Vec::new()
         } else {
@@ -788,6 +810,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .await
                 .map_err(Self::engine_refusal)?
         };
+        let first_run = (conn.last_run_at.is_none() && !pairs.iter().any(|p| p.has_base))
+            || plans
+                .iter()
+                .any(|p| p.ops.iter().any(|o| o.op == Op::Conflict));
         let ttl = self.inner.settings.preview_ttl;
         let prev = Prev {
             id: PreviewId::mint()?,
@@ -825,9 +851,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .clone()
                 .filter(|_| p.state == PairState::Held)
                 .or_else(|| match plan.and_then(|x| x.blocked.clone()) {
-                    Some(Block::Emptied(m)) | Some(Block::Gone(m)) | Some(Block::Failed(m)) => {
-                        Some(m)
-                    }
+                    Some(Block::Emptied(m))
+                    | Some(Block::Gone(m))
+                    | Some(Block::Incomplete(m))
+                    | Some(Block::Failed(m)) => Some(m),
                     Some(Block::BaseMissing) => {
                         Some("the record of what was already copied is missing".into())
                     }
@@ -882,11 +909,6 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             Ok(Self::flat(&prev))
         })
         .await
-    }
-
-    /// Voids every preview of a connection (a stop does, D9).
-    async fn void(&self, connection: &ConnectionId) -> Out<()> {
-        Ok(self.inner.rec.previews_delete_of(connection).await?)
     }
 
     // ---- execute a preview --------------------------------------------------------------------
@@ -944,7 +966,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let endpoints = self.endpoints_of(&conn).await?;
 
         // a fresh plan must equal the previewed one (nothing is written before this)
-        let fresh_run = self.run_of(&conn, endpoints.clone(), &pairs, winner, false);
+        let fresh_run = self.run_of(&conn, endpoints.clone(), &pairs, winner, false, true);
         let fresh = if pairs.is_empty() {
             Vec::new()
         } else {
@@ -983,36 +1005,29 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         }
 
         // the person said yes: the states follow, then the run. Planning took a while, so a Stop may have
-        // come: it is looked for before and after, and every change names the state it was made for.
-        self.inner.rec.preview_delete(preview).await?;
+        // come: it is looked for before and after, and one transaction decides under the connection row lock.
         if flag.load(Ordering::SeqCst) {
+            self.inner.rec.preview_delete(preview).await?;
             return Err(Self::changed_since_preview());
         }
         let by = who(cx);
-        if conn.state != ConnectionState::Live {
-            let done = self
-                .inner
-                .rec
-                .set_connection_state_if(&conn.id, conn.state, ConnectionState::Live, &by)
-                .await?;
-            if !done {
-                return Err(Self::changed_since_preview());
-            }
+        let Some((conn_went_live, pairs_went_live)) = self
+            .inner
+            .rec
+            .activate_preview(preview, &conn.id, conn.state, &ids, &by)
+            .await?
+        else {
+            return Err(Self::changed_since_preview());
+        };
+        if conn_went_live {
             self.note(
                 &conn.person,
                 NewAct::state(conn.id, None, format!("{} is live", conn.login)),
             )
             .await?;
         }
-        for p in &pairs {
-            if p.state != PairState::Live
-                && p.state != PairState::Off
-                && self
-                    .inner
-                    .rec
-                    .set_pair_state_if_on(&p.id, p.state, PairState::Live, None)
-                    .await?
-            {
+        for pair_id in pairs_went_live {
+            if let Some(p) = pairs.iter().find(|p| p.id == pair_id) {
                 self.note(
                     &conn.person,
                     NewAct::state(conn.id, Some(p.id), format!("{} is live", p.ours_name)),
@@ -1022,25 +1037,24 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         }
         if flag.load(Ordering::SeqCst) {
             // the Stop may have fallen between the first look and the changes above: it wins
-            self.inner
-                .rec
-                .set_connection_state_if(
-                    &conn.id,
-                    ConnectionState::Live,
-                    ConnectionState::Stopped,
-                    &by,
-                )
-                .await?;
-            self.inner.rec.stop_pairs(&conn.id).await?;
+            self.inner.rec.stop_connection(&conn.id, &by).await?;
             return Err(Self::changed_since_preview());
         }
         if self.inner.rec.connection(&conn.id).await?.state != ConnectionState::Live {
             return Err(Self::changed_since_preview());
         }
         let result = self
-            .run_locked(cx, &conn.id, Mode::Approved(prev, winner), flag, endpoints)
+            .run_locked(
+                cx,
+                &conn.id,
+                Mode::Approved(prev, winner),
+                flag.clone(),
+                endpoints,
+            )
             .await?;
-        self.kick(&conn.id);
+        if !flag.load(Ordering::SeqCst) {
+            self.kick(&conn.id);
+        }
         let conn = self.inner.rec.connection(&conn.id).await?;
         Ok((conn, result))
     }
@@ -1118,10 +1132,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let writing = Arc::new(Writing {
             flag,
             pairs: Mutex::default(),
-            may_end: !matches!(mode, Mode::Approved(_, Winner::Theirs)),
         });
         let ctl = self.ctl(connection);
         *ctl.writing.lock().expect("lock") = Some(writing.clone());
+        let tick_gens = ctl.tick_gen.lock().expect("lock").clone();
         let all = rec.pairs_of(connection).await?;
         let (pairs, winner, approved): (Vec<PairRow>, Winner, Option<HashMap<PairId, PairPlan>>) =
             match &mode {
@@ -1136,7 +1150,11 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     let ids: Vec<PairId> = prev.plans.iter().filter_map(|p| p.pair).collect();
                     (
                         all.into_iter()
-                            .filter(|p| ids.contains(&p.id) && p.state == PairState::Live)
+                            .filter(|p| {
+                                ids.contains(&p.id)
+                                    && p.state == PairState::Live
+                                    && p.direction == Direction::Both
+                            })
                             .collect(),
                         *winner,
                         Some(
@@ -1166,12 +1184,26 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             &pairs,
             winner,
             matches!(mode, Mode::Scheduled),
+            matches!(mode, Mode::Approved(..)),
         );
         let result = self.inner.engine.execute(&run, &gate).await;
         *ctl.writing.lock().expect("lock") = None;
         let report = match result {
             Ok(r) => r,
-            Err(e) => return self.failed(&conn, &e).await,
+            Err(e) => {
+                if winner == Winner::Theirs {
+                    for row in &pairs {
+                        self.pair_waits(
+                            &conn,
+                            row,
+                            PairState::Held,
+                            "Could not finish keeping the other account's version; nothing else was overwritten and it waits for you to look.",
+                        )
+                        .await?;
+                    }
+                }
+                return self.failed(&conn, &e).await;
+            }
         };
         let mut out = RunResult {
             backoff: report
@@ -1187,7 +1219,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             let Some(row) = pairs.iter().find(|p| p.id == pid) else {
                 continue;
             };
-            let (rows, err) = self.record_pair(&conn, row, pr, run_id).await?;
+            let gen_before = tick_gens.get(&row.id).copied().unwrap_or(0);
+            let (rows, err) = self
+                .record_pair(&conn, row, pr, run_id, winner, gen_before)
+                .await?;
             copied += pr.done.iter().filter(|d| d.error.is_none()).count() as u32;
             out.rows.extend(rows);
             if run_error.is_none() {
@@ -1262,6 +1297,8 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         pair: &PairRow,
         pr: &PairReport,
         run: RunId,
+        winner: Winner,
+        gen_before: u64,
     ) -> Out<(Vec<ActRow>, Option<String>)> {
         let rec = &self.inner.rec;
         let mut rows = Vec::new();
@@ -1285,14 +1322,18 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     && matches!(pr.outcome, Outcome::Done)
                     && pr.done.iter().all(|d| d.error.is_none())
                 {
-                    rec.clear_pair_recheck(&pair.id).await?;
+                    let ctl = self.ctl(&conn.id);
+                    let _g = ctl.tick_lock.lock().await;
+                    if ctl.tick_gen(&pair.id) == gen_before {
+                        rec.clear_pair_recheck(&pair.id).await?;
+                    }
                 }
             }
             Outcome::Held(why) => {
                 self.pair_waits(conn, pair, PairState::Held, why).await?;
             }
             Outcome::Blocked(b) => match b {
-                Block::Emptied(why) => {
+                Block::Emptied(why) | Block::Incomplete(why) => {
                     self.pair_waits(conn, pair, PairState::Held, why).await?;
                 }
                 Block::BaseMissing => {
@@ -1326,6 +1367,17 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     self.publish(std::slice::from_ref(&row)).await;
                 }
             },
+        }
+        if winner == Winner::Theirs
+            && !(matches!(pr.outcome, Outcome::Done) && pr.done.iter().all(|d| d.error.is_none()))
+        {
+            self.pair_waits(
+                conn,
+                pair,
+                PairState::Held,
+                "Could not finish keeping the other account's version; nothing else was overwritten and it waits for you to look.",
+            )
+            .await?;
         }
 
         // the traffic: one row per operation, or one summary row for a bulk change
@@ -1473,22 +1525,20 @@ impl<E: Engine, W: Wiring> Service<E, W> {
     ) -> Out<ConnRow> {
         let conn = self.owned(scope, connection).await?;
         let rec = &self.inner.rec;
-        if conn.state != ConnectionState::Stopped {
-            // the state first, then the flag: a run that registered its flag before reading the state
-            // is stopped by the flag, one that reads afterwards sees the state
-            rec.set_connection_state(connection, ConnectionState::Stopped, &who(cx), None)
-                .await?;
-            rec.stop_pairs(connection).await?;
+        let ctl = self.ctl(connection);
+        if let Some(flag) = ctl.current.lock().expect("lock").as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let changed = rec.stop_connection(connection, &who(cx)).await?;
+        if let Some(flag) = ctl.current.lock().expect("lock").as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if changed {
             self.note(
                 &conn.person,
                 NewAct::state(*connection, None, format!("{} is stopped", conn.login)),
             )
             .await?;
-        }
-        self.void(connection).await?;
-        let ctl = self.ctl(connection);
-        if let Some(flag) = ctl.current.lock().expect("lock").as_ref() {
-            flag.store(true, Ordering::SeqCst);
         }
         // a timer that sleeps wakes, sees the connection is no longer live and ends (and with the person's last
         // live connection, so does their event stream)
@@ -1545,15 +1595,19 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             if p.direction == direction && p.origin == Origin::Ticked && p.state == state {
                 return Ok(p);
             }
+            let ctl = self.ctl(&p.connection);
+            let tick_guard = ctl.tick_lock.lock().await;
             if !rec
                 .set_pair_tick(pair, p.state, direction, Origin::Ticked, state)
                 .await?
             {
+                drop(tick_guard);
                 continue;
             }
+            ctl.bump_tick(pair);
+            drop(tick_guard);
             rec.settle_pair(pair).await?;
             if state == PairState::Off {
-                let ctl = self.ctl(&p.connection);
                 let writing = ctl.writing.lock().expect("lock").clone();
                 if writing.is_some_and(|w| w.untick(pair)) {
                     // the other calendars of this account go on
@@ -1698,7 +1752,63 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .map_err(Self::engine_refusal)?;
         let ext = self.inner.wiring.declared(&name, &conn);
         let home = self.inner.wiring.home(&name);
-        Ok(declare::reconcile(rec, &conn, ext.as_ref(), &home, &seen).await?)
+        let ctl = self.ctl(connection);
+        let tick_guard = ctl.tick_lock.lock().await;
+        let out = declare::reconcile(rec, &conn, ext.as_ref(), &home, &seen).await?;
+        let pairs_now = rec.pairs_of(connection).await?;
+        for p in &pairs_now {
+            ctl.bump_tick(&p.id);
+        }
+        drop(tick_guard);
+        for id in &out.vanished {
+            if let Some(p) = pairs_now.iter().find(|p| p.id == *id) {
+                let why = p
+                    .reason
+                    .as_deref()
+                    .unwrap_or("the calendar is gone at the provider; nothing was removed");
+                self.note(
+                    &conn.person,
+                    NewAct::state(
+                        conn.id,
+                        Some(p.id),
+                        format!("{} is stopped: {why}", p.ours_name),
+                    ),
+                )
+                .await?;
+            }
+        }
+        for id in &out.declared_live {
+            if let Some(p) = pairs_now.iter().find(|p| p.id == *id) {
+                self.note(
+                    &conn.person,
+                    NewAct::state(conn.id, Some(p.id), format!("{} is live", p.ours_name)),
+                )
+                .await?;
+            }
+        }
+        for id in &out.undeclared {
+            if let Some(p) = pairs_now.iter().find(|p| p.id == *id) {
+                self.note(
+                    &conn.person,
+                    NewAct::state(
+                        conn.id,
+                        Some(p.id),
+                        format!("{} is no longer set up by declaration", p.ours_name),
+                    ),
+                )
+                .await?;
+            }
+        }
+        for id in &out.proposed {
+            if let Some(p) = pairs_now.iter().find(|p| p.id == *id) {
+                self.note(
+                    &conn.person,
+                    NewAct::state(conn.id, Some(p.id), format!("{} is suggested", p.ours_name)),
+                )
+                .await?;
+            }
+        }
+        Ok(out)
     }
 
     /// What waited for a person's sign-in goes on: their live connections run now, and the calendars of the ones

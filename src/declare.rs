@@ -165,14 +165,18 @@ pub async fn reconcile(
     // vanished: the calendar of theirs is gone (nothing is deleted anywhere)
     for p in &pairs {
         let gone = !urls.contains(&p.theirs.value);
-        if gone && !seen.theirs.is_empty() && matches!(p.state, PairState::Live | PairState::Held) {
-            rec.set_pair_state_if_on(
-                &p.id,
-                p.state,
-                PairState::Stopped,
-                Some("the calendar is gone at the provider; nothing was removed"),
-            )
-            .await?;
+        if gone
+            && !seen.theirs.is_empty()
+            && matches!(p.state, PairState::Live | PairState::Held)
+            && rec
+                .set_pair_state_if_on(
+                    &p.id,
+                    p.state,
+                    PairState::Stopped,
+                    Some("the calendar is gone at the provider; nothing was removed"),
+                )
+                .await?
+        {
             out.vanished.push(p.id);
         }
     }
@@ -228,8 +232,8 @@ pub async fn reconcile(
                     || p.why.as_deref() != Some(dp.why.as_str())
                     || p.direction != dp.direction
                 {
-                    // a pair somebody ticked is now declared: the declaration wins
-                    let state = if p.state == PairState::Held {
+                    // a pair somebody ticked is now declared: the declaration wins (off leaves held too)
+                    let state = if p.state == PairState::Held && dp.direction != Direction::Off {
                         PairState::Held
                     } else {
                         state

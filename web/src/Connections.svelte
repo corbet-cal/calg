@@ -21,6 +21,7 @@
   <tbody>
     {#each me.connections as c (c.id)}
       {@const held = count(c.id, (s) => s === "held")}
+      {@const stopped = count(c.id, (s) => s === "stopped")}
       <tr data-conn={c.provider}>
         <td>
           <strong>{providerName[c.provider] ?? c.provider}</strong>
@@ -33,7 +34,7 @@
         </td>
         <td>
           {count(c.id, (s) => s === "live" || s === "held")} kept the same,
-          {count(c.id, (s) => s === "proposed")} suggested{#if held}, <span class="warn">{held} paused</span>{/if}
+          {count(c.id, (s) => s === "proposed")} suggested{#if held}, <span class="warn">{held} paused</span>{/if}{#if c.state === "live" && stopped}, <span class="warn">{stopped} stopped</span>{/if}
         </td>
         <td>
           {#if c.last_run_error}<span class="fail">problem: {c.last_run_error}</span>

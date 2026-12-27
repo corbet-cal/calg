@@ -122,6 +122,8 @@ pub struct Run {
     pub pairs: Vec<PairRun>,
     /// Decides the conflicts of this run. The steady state is `Ours`; the first run's winner is chosen in the preview.
     pub winner: Winner,
+    /// When the person is previewing or has approved a preview, an emptied calendar is planned/applied rather than skipped.
+    pub allow_empty: bool,
 }
 
 /// What one pair's batch would do.
@@ -150,6 +152,8 @@ pub enum Block {
     BaseMissing,
     /// Their calendar is gone (`stopped` with the reason).
     Gone(String),
+    /// A listing contained an entry that failed (`held`, nothing removed).
+    Incomplete(String),
     /// The pair could not be planned or executed (the text goes to the activity as an error row).
     Failed(String),
 }
@@ -282,7 +286,6 @@ pub struct Scripted {
     inner: Mutex<ScriptState>,
 }
 
-#[derive(Default)]
 struct ScriptState {
     plans: BTreeMap<ConnectionId, Vec<Planned>>,
     failing: BTreeMap<String, String>,
@@ -294,6 +297,23 @@ struct ScriptState {
     executed: Vec<(ConnectionId, usize)>,
     backoff: Option<Backoff>,
     fail_run: Option<EngineError>,
+}
+
+impl Default for ScriptState {
+    fn default() -> Self {
+        ScriptState {
+            plans: BTreeMap::new(),
+            failing: BTreeMap::new(),
+            discovered: Discovered::default(),
+            our_items: Some(0),
+            their_items: Some(0),
+            base: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            executed: Vec::new(),
+            backoff: None,
+            fail_run: None,
+        }
+    }
 }
 
 impl Scripted {
@@ -368,7 +388,11 @@ impl Engine for Scripted {
                 our_items: s.our_items,
                 their_items: s.their_items,
                 base_missing: p.expect_base && !s.base.contains(&p.pair),
-                blocked: s.blocked.get(&p.pair).cloned(),
+                blocked: s
+                    .blocked
+                    .get(&p.pair)
+                    .filter(|b| !(run.allow_empty && matches!(b, Block::Emptied(_))))
+                    .cloned(),
             })
             .collect())
     }

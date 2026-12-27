@@ -710,7 +710,13 @@ impl VEngine {
         pair: &PairRun,
         ours_href: &str,
         theirs_href: &str,
+        allow_empty: bool,
     ) -> StoragePair {
+        let on_empty = if allow_empty {
+            OnEmpty::Sync
+        } else {
+            OnEmpty::Skip
+        };
         let alias = pair.pair.to_string();
         let mapping = SyncedCollection::mapped(
             alias,
@@ -721,17 +727,18 @@ impl VEngine {
                 href: theirs_href.to_owned(),
             },
         )
-        .on_empty(OnEmpty::Skip)
+        .on_empty(on_empty)
         .on_delete(OnDelete::Skip);
         StoragePair::new(a, b)
             .with_mode(Arc::new(TwoWaySync))
-            .on_empty(OnEmpty::Skip)
+            .on_empty(on_empty)
             .on_delete(OnDelete::Skip)
             .sync_properties(false)
             .with_mapping(mapping)
     }
 
     /// Plans one pair. `create`: the status file is made when missing (executing); else it is only read.
+    #[allow(clippy::too_many_arguments)]
     async fn plan_pair(
         &self,
         sides: &Sides,
@@ -740,6 +747,7 @@ impl VEngine {
         theirs_href: &str,
         winner: Winner,
         create: bool,
+        allow_empty: bool,
     ) -> Result<Planned1, EngineError> {
         let path = self.status_path(&pr.pair);
         let existed = path.exists();
@@ -757,7 +765,15 @@ impl VEngine {
         // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
         let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone());
         let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone());
-        let pair = Self::storage_pair(a.clone(), b.clone(), pr, ours_href, theirs_href);
+        let pair = Self::storage_pair(
+            a.clone(),
+            b.clone(),
+            pr,
+            ours_href,
+            theirs_href,
+            allow_empty,
+        );
+        let errors_before = sides.tap.listing_errors_len();
         let mut stream = Plan::new(pair.clone(), status.clone())
             .await
             .map_err(|e| err("planning", &e, &sides.tap))?;
@@ -765,6 +781,7 @@ impl VEngine {
         while let Some(next) = stream.next().await {
             batches.push(next.map_err(|e| err("planning", &e, &sides.tap))?);
         }
+        let incomplete = sides.tap.listing_error_since(errors_before);
         let alias = pr.pair.to_string();
         let emptied = take_records(&alias)
             .into_iter()
@@ -772,35 +789,57 @@ impl VEngine {
         let mut plan = PairPlan {
             pair: Some(pr.pair),
             base_missing: pr.expect_base && !existed,
-            blocked: emptied.map(|m| Block::Emptied(emptied_text(&m))),
+            blocked: incomplete
+                .map(|code| {
+                    Block::Incomplete(format!(
+                        "A calendar listing had an entry that failed (HTTP {code}), so nothing was removed and it waits for you to look."
+                    ))
+                })
+                .or_else(|| emptied.map(|m| Block::Emptied(emptied_text(&m)))),
             ..PairPlan::default()
         };
         let mut lost = HashMap::new();
         let mut kept = None;
-        for batch in batches {
-            if batch.stale_uids() > 0 {
-                // a mapping dropped from a run would flush the pair's rows: never run a pair without its mapping
-                continue;
+        if incomplete.is_none() {
+            for batch in batches {
+                if batch.stale_uids() > 0 {
+                    // a mapping dropped from a run would flush the pair's rows: never run a pair without its mapping
+                    continue;
+                }
+                for op in batch.items() {
+                    self.describe(op, sides, pr, winner, &mut plan, &mut lost)
+                        .await;
+                }
+                kept = Some(batch);
             }
-            for op in batch.items() {
-                self.describe(op, sides, pr, winner, &mut plan, &mut lost)
-                    .await;
-            }
-            kept = Some(batch);
         }
         if plan
             .ops
             .iter()
             .any(|o| o.op == Op::Remove && o.flow == Flow::In)
         {
-            plan.our_items = sides.a.list_items(ours_href).await.ok().map(|v| v.len());
+            let before = sides.tap.listing_errors_len();
+            plan.our_items = sides
+                .a
+                .list_items(ours_href)
+                .await
+                .ok()
+                .filter(|_| sides.tap.listing_error_since(before).is_none())
+                .map(|v| v.len());
         }
         if plan
             .ops
             .iter()
             .any(|o| o.op == Op::Remove && o.flow == Flow::Out)
         {
-            plan.their_items = sides.b.list_items(theirs_href).await.ok().map(|v| v.len());
+            let before = sides.tap.listing_errors_len();
+            plan.their_items = sides
+                .b
+                .list_items(theirs_href)
+                .await
+                .ok()
+                .filter(|_| sides.tap.listing_error_since(before).is_none())
+                .map(|v| v.len());
         }
         Ok(Planned1 {
             a,
@@ -923,7 +962,15 @@ impl Engine for VEngine {
                 .find(|c| norm_href(&c.href) == norm_href(&pr.ours_href));
             match found_ours {
                 Some(o) => match self
-                    .plan_pair(&sides, pr, &o.href, &found_theirs.href, run.winner, false)
+                    .plan_pair(
+                        &sides,
+                        pr,
+                        &o.href,
+                        &found_theirs.href,
+                        run.winner,
+                        false,
+                        run.allow_empty,
+                    )
                     .await
                 {
                     Ok(p) => plans.push(p.plan),
@@ -937,11 +984,22 @@ impl Engine for VEngine {
                 None => {
                     // our calendar does not exist yet: a preview writes nothing, not even an empty calendar.
                     // Everything of theirs would be added to ours.
+                    let errors_before = sides.tap.listing_errors_len();
                     let items = sides
                         .b
                         .get_all_items(&found_theirs.href)
                         .await
                         .map_err(|e| err("reading the calendar of theirs", &e, &sides.tap))?;
+                    if let Some(code) = sides.tap.listing_error_since(errors_before) {
+                        plans.push(PairPlan {
+                            pair: Some(pr.pair),
+                            blocked: Some(Block::Incomplete(format!(
+                                "A calendar listing had an entry that failed (HTTP {code}), so nothing was removed and it waits for you to look."
+                            ))),
+                            ..PairPlan::default()
+                        });
+                        continue;
+                    }
                     let mut plan = PairPlan {
                         pair: Some(pr.pair),
                         ..PairPlan::default()
@@ -1049,7 +1107,9 @@ impl Engine for VEngine {
             };
             // Both calendars show the markers they had when this pair last ran with success: nothing changed on
             // either side, so the pair is not even planned. A side that gives no marker is never skipped.
-            if let (Some(o), Some(t)) = (o_marker, t_marker.clone()) {
+            if !run.allow_empty
+                && let (Some(o), Some(t)) = (o_marker, t_marker.clone())
+            {
                 let marks = (o, t);
                 if self.status_path(&pr.pair).exists()
                     && self.read_marks(&pr.pair).as_ref() == Some(&marks)
@@ -1061,7 +1121,15 @@ impl Engine for VEngine {
                 seen[idx] = Some(marks);
             }
             let mut planned = match self
-                .plan_pair(&sides, pr, &ours_href, &t.href, run.winner, true)
+                .plan_pair(
+                    &sides,
+                    pr,
+                    &ours_href,
+                    &t.href,
+                    run.winner,
+                    true,
+                    run.allow_empty,
+                )
                 .await
             {
                 Ok(p) => p,

@@ -21,6 +21,7 @@
 
 use std::{
     borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -142,6 +143,109 @@ fn server_scheduled(ics: &str) -> bool {
         None
     });
     found
+}
+
+#[derive(Default)]
+struct EventPeople {
+    /// Organiser addresses (lowercased value after the first unquoted colon) that the server schedules itself.
+    server_organizers: BTreeSet<String>,
+    organizers: BTreeSet<String>,
+    attendees: BTreeSet<String>,
+}
+
+/// Parses every `VEVENT` in `ics` (keyed by normalized `RECURRENCE-ID`), ignoring `VALARM` blocks.
+fn event_people(ics: &str) -> BTreeMap<String, EventPeople> {
+    let eol = if ics.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = ics.split(eol).collect();
+    let mut events: BTreeMap<String, EventPeople> = BTreeMap::new();
+    let mut current: Option<(String, EventPeople)> = None;
+    let mut alarm = 0usize;
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i + 1;
+        while j < lines.len() && lines[j].starts_with([' ', '\t']) {
+            j += 1;
+        }
+        let first = lines[i];
+        let upper = first.get(..16).unwrap_or(first).to_ascii_uppercase();
+        if upper.starts_with("BEGIN:VEVENT") {
+            current = Some((String::new(), EventPeople::default()));
+            alarm = 0;
+        } else if upper.starts_with("END:VEVENT") {
+            if let Some((key, people)) = current.take() {
+                events.insert(key, people);
+            }
+            alarm = 0;
+        } else if let Some((rec_id, people)) = current.as_mut() {
+            if upper.starts_with("BEGIN:VALARM") {
+                alarm += 1;
+            } else if upper.starts_with("END:VALARM") {
+                alarm = alarm.saturating_sub(1);
+            } else if alarm == 0 {
+                let named = |n: &str| {
+                    upper.starts_with(n)
+                        && matches!(upper.as_bytes().get(n.len()), Some(b';' | b':'))
+                };
+                if named("RECURRENCE-ID") {
+                    let full = unfold(&lines[i..j]);
+                    if let Some((_, v)) = split_line(&full) {
+                        *rec_id = v.trim().to_ascii_lowercase();
+                    }
+                } else if named("ORGANIZER") {
+                    let full = unfold(&lines[i..j]);
+                    if let Some((_, v)) = split_line(&full) {
+                        let addr = v.trim().to_ascii_lowercase();
+                        if rewrite(&full).is_some() {
+                            people.server_organizers.insert(addr.clone());
+                        }
+                        people.organizers.insert(addr);
+                    }
+                } else if named("ATTENDEE") {
+                    let full = unfold(&lines[i..j]);
+                    if let Some((_, v)) = split_line(&full) {
+                        people.attendees.insert(v.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    events
+}
+
+/// Refuses an incoming update that removes a server-scheduled organiser or any guest from a meeting our
+/// server schedules itself, because Stalwart would mail cancellations when overwritten.
+fn check_server_scheduled_edit(
+    stored: &str,
+    incoming: &str,
+) -> std::result::Result<(), &'static str> {
+    let before = event_people(stored);
+    let after = event_people(incoming);
+    for (rec_id, old) in before {
+        if old.server_organizers.is_empty() {
+            continue;
+        }
+        let Some(new) = after.get(&rec_id) else {
+            return Err(
+                "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+            );
+        };
+        if !old
+            .server_organizers
+            .iter()
+            .all(|o| new.organizers.contains(o))
+        {
+            return Err(
+                "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+            );
+        }
+        if !old.attendees.iter().all(|a| new.attendees.contains(a)) {
+            return Err(
+                "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The organiser lines without any `SCHEDULE-AGENT`; the attendees are left as they are.
@@ -353,6 +457,9 @@ impl Storage for Mailsafe {
         // of this (`Schedule-Reply: F` keeps it silent).
         let (stored, _) = self.inner.get_item(href).await?;
         let mut item = safe(item);
+        if let Err(msg) = check_server_scheduled_edit(stored.as_str(), item.as_str()) {
+            return Err(ErrorKind::InvalidData.error(msg));
+        }
         if server_scheduled(stored.as_str())
             && let Cow::Owned(s) = organizer_scheduled_by_server(item.as_str())
         {

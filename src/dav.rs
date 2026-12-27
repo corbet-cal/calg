@@ -25,10 +25,13 @@ use std::{
 };
 
 use http::{HeaderName, HeaderValue, Method, Request, Response, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Bytes};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
+use roxmltree::Document;
 use tower_service::Service;
 
 use crate::b64;
@@ -44,6 +47,8 @@ pub struct Tap {
     retry_after: Mutex<Option<Duration>>,
     /// How often a server turned down a `sync-collection` report (an expired sync token).
     pub refused_tokens: AtomicU64,
+    /// HTTP status codes of failed entries seen in 207 listing responses.
+    listing_errors: Mutex<Vec<u16>>,
 }
 
 impl Tap {
@@ -55,6 +60,13 @@ impl Tap {
         self.busy
             .load(Ordering::Relaxed)
             .then(|| *self.retry_after.lock().expect("lock"))
+    }
+    pub fn listing_errors_len(&self) -> usize {
+        self.listing_errors.lock().expect("lock").len()
+    }
+    pub fn listing_error_since(&self, before: usize) -> Option<u16> {
+        let errs = self.listing_errors.lock().expect("lock");
+        errs.get(before).copied()
     }
 }
 
@@ -134,11 +146,13 @@ where
     S: Service<Request<String>, Response = Response<B>> + Clone + Send + 'static,
     S::Error: Error + Send + Sync + 'static,
     S::Future: Send + 'static,
-    B: Send + 'static,
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Error + Send + Sync + 'static,
 {
-    type Response = Response<B>;
+    type Response = Response<Full<Bytes>>;
     type Error = GuardError;
-    type Future = Pin<Box<dyn Future<Output = Result<Response<B>, GuardError>> + Send>>;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<Full<Bytes>>, GuardError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), GuardError>> {
         self.inner
@@ -147,10 +161,10 @@ where
     }
 
     fn call(&mut self, mut req: Request<String>) -> Self::Future {
-        if is_write(req.method()) && self.stop.load(Ordering::SeqCst) {
+        let write = is_write(req.method());
+        if write && self.stop.load(Ordering::SeqCst) {
             return Box::pin(std::future::ready(Err(GuardError::Stopped)));
         }
-        self.tap.requests.fetch_add(1, Ordering::Relaxed);
         if req.method() == Method::DELETE {
             req.headers_mut().insert(
                 HeaderName::from_static("schedule-reply"),
@@ -160,18 +174,27 @@ where
         // the library answers a refused token by asking again without one, and that answer names no deletions:
         // the refusal is noted here, where it can still be seen (`Mailsafe::changed_since`)
         let sync = req.method().as_str() == "REPORT" && req.body().contains("sync-collection");
+        let list_depth1 = req.method().as_str() == "PROPFIND"
+            && req
+                .headers()
+                .get("depth")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "1");
+        let check_list = (sync || list_depth1).then(|| (req.uri().path().to_owned(), sync));
         let tap = self.tap.clone();
         match &self.auth {
             Login::Fixed(h) => {
                 req.headers_mut().insert(header::AUTHORIZATION, h.clone());
+                tap.requests.fetch_add(1, Ordering::Relaxed);
                 let fut = self.inner.call(req);
                 Box::pin(async move {
                     let resp = fut.await.map_err(|e| GuardError::Http(Box::new(e)))?;
-                    settle(resp, &tap, None, sync)
+                    settle(resp, &tap, None, sync, check_list).await
                 })
             }
             Login::Bearer(source) => {
                 let source = source.clone();
+                let stop = self.stop.clone();
                 // the client is a handle onto shared connections and is always ready: a clone does the call
                 let mut inner = self.inner.clone();
                 Box::pin(async move {
@@ -181,32 +204,108 @@ where
                             format!("the sign-in token could not be renewed: {why}").into(),
                         ),
                     })?;
+                    // a Stop may have completed while the token was being renewed
+                    if write && stop.load(Ordering::SeqCst) {
+                        return Err(GuardError::Stopped);
+                    }
                     let mut v = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
                         .map_err(|_| {
                             GuardError::SignIn("the token is not a header value".into())
                         })?;
                     v.set_sensitive(true);
                     req.headers_mut().insert(header::AUTHORIZATION, v);
+                    tap.requests.fetch_add(1, Ordering::Relaxed);
                     let resp = inner
                         .call(req)
                         .await
                         .map_err(|e| GuardError::Http(Box::new(e)))?;
-                    settle(resp, &tap, Some(&*source), sync)
+                    settle(resp, &tap, Some(&*source), sync, check_list).await
                 })
             }
         }
     }
 }
 
+fn status_code(text: &str) -> Option<u16> {
+    text.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Returns the first failing HTTP status code in a 207 listing response that vstorage would discard.
+fn listing_failure(xml: &str, req_path: &str, sync: bool) -> Option<u16> {
+    let doc = Document::parse(xml).ok()?;
+    let req_norm = crate::vengine::norm_href(req_path);
+    for resp in doc
+        .descendants()
+        .filter(|n| n.has_tag_name(("DAV:", "response")))
+    {
+        if let Some(code) = resp
+            .children()
+            .find(|n| n.has_tag_name(("DAV:", "status")))
+            .and_then(|n| n.text())
+            .and_then(status_code)
+        {
+            let bad = if sync {
+                !(200..300).contains(&code) && code != 404
+            } else {
+                !(200..300).contains(&code)
+            };
+            if bad {
+                return Some(code);
+            }
+        }
+        let mut any_propstat = false;
+        let mut any_ok = false;
+        let mut first_bad: Option<u16> = None;
+        for ps in resp
+            .children()
+            .filter(|n| n.has_tag_name(("DAV:", "propstat")))
+        {
+            any_propstat = true;
+            if let Some(code) = ps
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "status")))
+                .and_then(|n| n.text())
+                .and_then(status_code)
+            {
+                if (200..300).contains(&code) {
+                    any_ok = true;
+                } else if code != 404 {
+                    return Some(code);
+                } else {
+                    first_bad.get_or_insert(code);
+                }
+            }
+        }
+        if any_propstat && !any_ok {
+            let href = resp
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "href")))
+                .and_then(|n| n.text())
+                .unwrap_or("");
+            if crate::vengine::norm_href(href) != req_norm {
+                return Some(first_bad.unwrap_or(404));
+            }
+        }
+    }
+    None
+}
+
 /// What every answer notes: a 401 to a bearer token is forgotten (the next request asks again); a 429 or a 5xx
-/// makes the connection back off for the server's Retry-After (D8).
-fn settle<B>(
+/// makes the connection back off for the server's Retry-After (D8); failed entries in a 207 listing are noted.
+async fn settle<B>(
     resp: Response<B>,
     tap: &Tap,
     bearer: Option<&dyn Bearer>,
     sync: bool,
-) -> Result<Response<B>, GuardError> {
-    let status = resp.status().as_u16();
+    check_list: Option<(String, bool)>,
+) -> Result<Response<Full<Bytes>>, GuardError>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Error + Send + Sync + 'static,
+{
+    let (parts, body) = resp.into_parts();
+    let status = parts.status.as_u16();
     if sync && matches!(status, 403 | 409 | 412) {
         tap.refused_tokens.fetch_add(1, Ordering::Relaxed);
     }
@@ -217,8 +316,8 @@ fn settle<B>(
     }
     if status == 429 || (500..600).contains(&status) {
         tap.busy.store(true, Ordering::Relaxed);
-        if let Some(secs) = resp
-            .headers()
+        if let Some(secs) = parts
+            .headers
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -228,7 +327,19 @@ fn settle<B>(
             *slot = Some(slot.map_or(d, |old| old.max(d)));
         }
     }
-    Ok(resp)
+    let bytes = body
+        .collect()
+        .await
+        .map_err(|e| GuardError::Http(Box::new(e)))?
+        .to_bytes();
+    if status == 207
+        && let Some((req_path, is_sync)) = check_list
+        && let Ok(xml) = std::str::from_utf8(&bytes)
+        && let Some(code) = listing_failure(xml, &req_path, is_sync)
+    {
+        tap.listing_errors.lock().expect("lock").push(code);
+    }
+    Ok(Response::from_parts(parts, Full::new(bytes)))
 }
 
 /// One HTTP client for both http and https (the system's own roots are not needed: the web PKI roots are built in).

@@ -52,6 +52,7 @@ Our server and the identity provider are one world: calg reaches the person's ca
 * **Secrets**: only files under `--credentials` (`grant-key`, and one file named by the connection's reference for each outside account: its app password), read when a run needs them, never logged; the record holds only the sealed refresh tokens.
 * **Discovery** lists only event calendars: one PROPFIND of `supported-calendar-component-set` per collection; a collection that names a component set without VEVENT (Reminders, a task list) is skipped. A collection whose answer is unclear is kept.
 * **Page**: build `web/` (`npm ci && npm run build`) and compile with `--features page` to embed it; without the feature the binary serves the API only and `cargo test` needs no Node.
+* **Rolling back**: before rolling back to the release before migration `0004_recheck`, stop every live pair with `recheck = true` (Stop its connection in the page, or run `UPDATE pair SET state = 'stopped' WHERE recheck AND state = 'live'`). The older binary ignores `recheck` and outbound removal limits, so any live pair awaiting recheck would carry out pending removals without review.
 
 ## Release
 

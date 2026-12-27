@@ -895,3 +895,678 @@ async fn a_push_does_not_cut_short_the_wait_the_server_asked_for() {
     assert_eq!(w.engine.executed().len(), runs, "a kick ran into the wait");
     w.svc.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_reading_an_already_stopped_account_still_beats_a_resume() {
+    let w = world("svc_stop_already_stopped", quiet()).await;
+    w.svc.stop(&cx("s1"), None, &w.conn).await.expect("stop");
+
+    // Insert and lock a dummy preview BEFORE creating the resume preview so PostgreSQL scans and
+    // blocks on the dummy row inside `stop`'s `DELETE FROM preview` without touching `prev`.
+    let dummy = cal::id::PreviewId::mint().expect("preview id");
+    let mut locker = w.rec.client().await.expect("locker client");
+    locker
+        .execute(
+            "INSERT INTO preview (id, person, connection, intent, first_run, expires_at, plans) \
+             VALUES ($1, $2, $3, 'review', false, now() + interval '1 hour', '[]')",
+            &[
+                &calg::record::pid(dummy),
+                &calg::record::pid(w.person),
+                &calg::record::pid(w.conn),
+            ],
+        )
+        .await
+        .expect("insert dummy preview");
+    let tx = locker.transaction().await.expect("begin tx");
+    tx.query_one(
+        "SELECT 1 FROM preview WHERE id = $1 FOR UPDATE",
+        &[&calg::record::pid(dummy)],
+    )
+    .await
+    .expect("lock dummy preview");
+
+    let prev = w
+        .svc
+        .confirm_view(None, &w.conn, Intent::Resume, None)
+        .await
+        .expect("resume preview");
+
+    let stop_svc = w.svc.clone();
+    let stop_conn = w.conn;
+    let stop_task = tokio::spawn(async move { stop_svc.stop(&cx("s2"), None, &stop_conn).await });
+
+    let probe = w.rec.client().await.expect("probe client");
+    let mut stop_blocked = false;
+    for _ in 0..100 {
+        let waiting: i64 = probe
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM preview%'",
+                &[],
+            )
+            .await
+            .expect("query pg_stat_activity")
+            .get(0);
+        if waiting >= 1 {
+            stop_blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(stop_blocked, "stop did not block on the preview row lock");
+
+    let res_svc = w.svc.clone();
+    let res_id = prev.id;
+    let res_task = tokio::spawn(async move {
+        res_svc
+            .execute_preview(&cx("r1"), None, &res_id, None)
+            .await
+    });
+
+    // Either resume finishes immediately (bug: bypassed stop lock) or blocks waiting for stop's lock.
+    for _ in 0..100 {
+        if res_task.is_finished() {
+            break;
+        }
+        let waiters: i64 = probe
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .expect("query waiters")
+            .get(0);
+        if waiters >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    tx.rollback().await.expect("rollback locker");
+    let _ = stop_task.await.expect("stop join");
+    let _ = res_task.await.expect("resume join");
+
+    assert_eq!(
+        w.rec.connection(&w.conn).await.expect("conn").state,
+        ConnectionState::Stopped
+    );
+    assert_ne!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Live
+    );
+    assert!(w.svc.run_now(&cx("after"), &w.conn).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_count_holds_removals_instead_of_skipping_the_percent_check() {
+    let w = world("svc_failed_count", quiet()).await;
+    w.engine.set_their_items(None);
+    w.engine.seed(&w.conn, removals_out(&w, 3));
+    let r = w.svc.run_now(&cx("fc1"), &w.conn).await.expect("run");
+    assert!(
+        r.rows.is_empty(),
+        "removals ran despite failed count: {:?}",
+        r.rows
+    );
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_first_run_conflict_with_theirs_winning_holds_instead_of_retrying_with_ours() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_theirs_fail").await;
+    let engine = Arc::new(Scripted::default());
+    let svc = Service::new(rec.clone(), engine.clone(), NoServers, quiet());
+    let person = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("calendar");
+    let conn = svc
+        .propose(
+            &cx("tf1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![Candidate {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let pair = rec.pairs_of(&conn.id).await.expect("pairs")[0].id;
+
+    let mut conflict = op(pair, "c1", Flow::Out, Op::Conflict, "Board");
+    conflict.detail = "SUMMARY:Board (theirs)".into();
+    engine.seed(&conn.id, vec![conflict.clone()]);
+    engine.fail("c1", "destination read failed");
+
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    svc.execute_preview(
+        &cx("tf2"),
+        None,
+        &prev.id,
+        Some(calg::engine::Winner::Theirs),
+    )
+    .await
+    .expect("execute");
+
+    assert_eq!(
+        rec.pair(&pair).await.expect("pair").state,
+        PairState::Held,
+        "pair stayed live after a failed theirs-wins conflict"
+    );
+
+    // Scheduled retry must not overwrite their chosen version with ours.
+    engine.heal("c1");
+    engine.seed(&conn.id, vec![conflict.clone()]);
+    let retry = svc.run_now(&cx("tf3"), &conn.id).await.expect("retry");
+    assert!(
+        retry.rows.is_empty(),
+        "scheduled retry ran over held conflict: {:?}",
+        retry.rows
+    );
+
+    // Review must still let the person choose theirs again.
+    let review = svc
+        .confirm_view(None, &conn.id, Intent::Review, Some(&pair))
+        .await
+        .expect("review");
+    assert!(review.first_run, "review with a conflict must ask winner");
+    assert!(
+        svc.execute_preview(&cx("tf_none"), None, &review.id, None)
+            .await
+            .is_err(),
+        "review with a conflict must require a winner"
+    );
+    let (_, done) = svc
+        .execute_preview(
+            &cx("tf4"),
+            None,
+            &review.id,
+            Some(calg::engine::Winner::Theirs),
+        )
+        .await
+        .expect("review execute");
+    assert_eq!(done.rows.len(), 1);
+    assert_eq!((done.rows[0].kind, done.rows[0].ok), (Kind::Conflict, true));
+    assert_eq!(rec.pair(&pair).await.expect("pair").state, PairState::Live);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untick_during_an_approved_run_with_theirs_winning_cancels_remaining_writes() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_untick_theirs").await;
+    let inner = Arc::new(Scripted::default());
+    let armed = Arc::new(std::sync::Mutex::new(None));
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let engine = Unticking {
+        inner: inner.clone(),
+        pair: armed.clone(),
+        svc: slot.clone(),
+    };
+    let svc = Service::new(rec.clone(), engine, NoServers, quiet());
+    let _ = slot.set(svc.clone());
+    let person = rec.person("alice").await.expect("person");
+    let cal1 = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal1");
+    let cal2 = rec
+        .add_our_calendar(&person, "home", "/cal/alice/home/", "own", true)
+        .await
+        .expect("cal2");
+    let conn = svc
+        .propose(
+            &cx("ut1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![
+                Candidate {
+                    ours: cal1.id,
+                    theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+                },
+                Candidate {
+                    ours: cal2.id,
+                    theirs: External::new("caldav", "calendar", "/t/home/").expect("ext"),
+                },
+            ],
+        )
+        .await
+        .expect("propose");
+    let pairs = rec.pairs_of(&conn.id).await.expect("pairs");
+    let p_home = pairs.iter().find(|p| p.ours_name == "home").unwrap().id;
+    let p_work = pairs.iter().find(|p| p.ours_name == "work").unwrap().id;
+    inner.seed(
+        &conn.id,
+        vec![
+            op(p_home, "h1", Flow::In, Op::Add, "Home event"),
+            op(p_work, "w1", Flow::In, Op::Add, "Work event"),
+        ],
+    );
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    *armed.lock().expect("lock") = Some(p_home);
+    let (_, r) = svc
+        .execute_preview(
+            &cx("ut2"),
+            None,
+            &prev.id,
+            Some(calg::engine::Winner::Theirs),
+        )
+        .await
+        .expect("execute");
+    assert!(
+        r.rows.is_empty(),
+        "writes continued after untick during theirs-wins run: {:?}",
+        r.rows
+    );
+    assert_eq!(
+        rec.pair(&p_home).await.expect("p_home").state,
+        PairState::Off
+    );
+    assert_eq!(
+        rec.pair(&p_work).await.expect("p_work").state,
+        PairState::Held,
+        "unfinished second pair must be held, not left live for an ours-wins retry"
+    );
+}
+
+/// Pauses right after `inner.execute` returns so the test can tick a pair before `record_pair` runs.
+struct AfterExecute {
+    inner: Arc<Scripted>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl calg::engine::Engine for AfterExecute {
+    async fn discover(
+        &self,
+        e: &calg::engine::Endpoints,
+    ) -> Result<calg::engine::Discovered, EngineError> {
+        self.inner.discover(e).await
+    }
+    async fn plan(
+        &self,
+        run: &calg::engine::Run,
+    ) -> Result<Vec<calg::engine::PairPlan>, EngineError> {
+        self.inner.plan(run).await
+    }
+    async fn execute(
+        &self,
+        run: &calg::engine::Run,
+        gate: &dyn calg::engine::Gate,
+    ) -> Result<calg::engine::Report, EngineError> {
+        let report = self.inner.execute(run, gate).await?;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(report)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recheck_asked_for_while_another_pair_runs_is_not_cleared_by_the_old_report() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_recheck_race").await;
+    let inner = Arc::new(Scripted::default());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = AfterExecute {
+        inner: inner.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        armed: armed.clone(),
+    };
+    let svc = Service::new(rec.clone(), engine, NoServers, quiet());
+    let person = rec.person("alice").await.expect("person");
+    let cal1 = rec
+        .add_our_calendar(&person, "home", "/cal/alice/home/", "own", true)
+        .await
+        .expect("cal1");
+    let cal2 = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal2");
+    let conn = svc
+        .propose(
+            &cx("rr1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![
+                Candidate {
+                    ours: cal1.id,
+                    theirs: External::new("caldav", "calendar", "/t/home/").expect("ext"),
+                },
+                Candidate {
+                    ours: cal2.id,
+                    theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+                },
+            ],
+        )
+        .await
+        .expect("propose");
+    let pairs = rec.pairs_of(&conn.id).await.expect("pairs");
+    let p1 = pairs.iter().find(|p| p.ours_name == "home").unwrap().id;
+
+    // Mark p1 live with base and an existing recheck (the run below has no removals so it completes cleanly).
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    rec.set_pair_has_base(&p1, true).await.expect("has_base");
+    svc.tick(&cx("rr_off0"), None, &p1, Direction::Off)
+        .await
+        .expect("off0");
+    svc.tick(&cx("rr_on0"), None, &p1, Direction::Both)
+        .await
+        .expect("on0");
+    assert!(rec.pair(&p1).await.expect("p1").recheck);
+
+    // Pause right after execute returns (simulating p1 done while p2 ran), untick & retick p1.
+    // The old report for p1 must not clear the newly requested recheck.
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let exec_svc = svc.clone();
+    let prev_id = prev.id;
+    let task = tokio::spawn(async move {
+        exec_svc
+            .execute_preview(&cx("rr2"), None, &prev_id, Some(calg::engine::Winner::Ours))
+            .await
+    });
+    entered.notified().await;
+    svc.tick(&cx("rr_off"), None, &p1, Direction::Off)
+        .await
+        .expect("off");
+    svc.tick(&cx("rr_on"), None, &p1, Direction::Both)
+        .await
+        .expect("on");
+    release.notify_one();
+    task.await.expect("join").expect("execute");
+
+    assert!(
+        rec.pair(&p1).await.expect("p1").recheck,
+        "old report cleared a newly requested recheck"
+    );
+    inner.seed(&conn.id, vec![op(p1, "r1", Flow::Out, Op::Remove, "gone")]);
+    let r = svc.run_now(&cx("rr3"), &conn.id).await.expect("run");
+    assert!(
+        r.rows.is_empty(),
+        "removal executed after recheck was cleared: {:?}",
+        r.rows
+    );
+    assert_eq!(rec.pair(&p1).await.expect("p1").state, PairState::Held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untick_and_retick_before_has_base_is_recorded_still_sets_recheck() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_recheck_before_base").await;
+    let inner = Arc::new(Scripted::default());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = AfterExecute {
+        inner: inner.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        armed: armed.clone(),
+    };
+    let svc = Service::new(rec.clone(), engine, NoServers, quiet());
+    let person = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal");
+    let conn = svc
+        .propose(
+            &cx("rb1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![Candidate {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let pair = rec.pairs_of(&conn.id).await.expect("pairs")[0].id;
+    assert!(!rec.pair(&pair).await.expect("pair").has_base);
+
+    inner.seed(&conn.id, vec![op(pair, "a1", Flow::In, Op::Add, "first")]);
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let exec_svc = svc.clone();
+    let prev_id = prev.id;
+    let task = tokio::spawn(async move {
+        exec_svc
+            .execute_preview(&cx("rb2"), None, &prev_id, Some(calg::engine::Winner::Ours))
+            .await
+    });
+    entered.notified().await;
+    svc.tick(&cx("rb_off"), None, &pair, Direction::Off)
+        .await
+        .expect("off");
+    svc.tick(&cx("rb_on"), None, &pair, Direction::Both)
+        .await
+        .expect("on");
+    release.notify_one();
+    task.await.expect("join").expect("execute");
+
+    assert!(
+        rec.pair(&pair).await.expect("pair").recheck,
+        "untick/retick before has_base was recorded did not set recheck"
+    );
+    inner.seed(
+        &conn.id,
+        vec![op(pair, "r1", Flow::Out, Op::Remove, "gone")],
+    );
+    let r = svc.run_now(&cx("rb3"), &conn.id).await.expect("run");
+    assert!(
+        r.rows.is_empty(),
+        "removal executed without recheck: {:?}",
+        r.rows
+    );
+    assert_eq!(rec.pair(&pair).await.expect("pair").state, PairState::Held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_pair_declared_off_becomes_off_and_cannot_be_reviewed_or_executed() {
+    let (w, hook) = meanwhile_world("svc_held_decl_off").await;
+    w.rec
+        .set_pair_state(&w.pair, PairState::Held, Some("too many removals"))
+        .await
+        .expect("held");
+    w.engine.set_discovered(calg::engine::Discovered {
+        ours: Vec::new(),
+        theirs: vec![calg::engine::DiscCal {
+            href: "/t/work/".into(),
+            name: "work".into(),
+        }],
+    });
+    let ext = calg::decl::ExternalDecl {
+        pairs: vec![calg::decl::DeclaredPair {
+            ours: "work".into(),
+            theirs: "work".into(),
+            direction: Direction::Off,
+            why: "never".into(),
+        }],
+        ..serde_json::from_value(serde_json::json!({ "provider": "caldav", "login": "alice" }))
+            .expect("declaration")
+    };
+    *hook.declared.lock().expect("lock") = Some(ext);
+    w.svc.refresh(&w.conn).await.expect("refresh");
+
+    let p = w.rec.pair(&w.pair).await.expect("pair");
+    assert_eq!(p.direction, Direction::Off);
+    assert_eq!(
+        p.state,
+        PairState::Off,
+        "held pair declared off stayed held"
+    );
+    assert!(
+        p.reason.is_none(),
+        "reason should be cleared: {:?}",
+        p.reason
+    );
+    assert!(
+        w.svc
+            .confirm_view(None, &w.conn, Intent::Review, Some(&w.pair))
+            .await
+            .is_err(),
+        "review must be refused for a pair declared off"
+    );
+
+    // Defense-in-depth: even if a review preview was created before the pair flipped to direction=off,
+    // executing it must not promote or run the pair.
+    let (w2, _) = meanwhile_world("svc_held_decl_off_race").await;
+    w2.rec
+        .set_pair_state(&w2.pair, PairState::Held, Some("too many removals"))
+        .await
+        .expect("held");
+    w2.engine
+        .seed(&w2.conn, vec![op(w2.pair, "x1", Flow::Out, Op::Add, "no")]);
+    let prev = w2
+        .svc
+        .confirm_view(None, &w2.conn, Intent::Review, Some(&w2.pair))
+        .await
+        .expect("review");
+    w2.rec
+        .redeclare_pair(
+            &w2.pair,
+            PairState::Held,
+            Direction::Off,
+            PairState::Held,
+            "never",
+        )
+        .await
+        .expect("redeclare");
+    assert!(
+        w2.svc
+            .confirm_view(None, &w2.conn, Intent::Review, Some(&w2.pair))
+            .await
+            .is_err(),
+        "review must refuse direction=off even if state is still held"
+    );
+    let (_, r) = w2
+        .svc
+        .execute_preview(
+            &cx("off_exec"),
+            None,
+            &prev.id,
+            Some(calg::engine::Winner::Ours),
+        )
+        .await
+        .expect("execute");
+    assert!(
+        r.rows.is_empty(),
+        "executed a pair declared off: {:?}",
+        r.rows
+    );
+    assert_ne!(
+        w2.rec.pair(&w2.pair).await.expect("pair").state,
+        PairState::Live,
+        "review promoted a direction=off pair to live"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emptied_calendar_can_be_left_by_approving_a_review() {
+    let w = world("svc_empty_review", quiet()).await;
+    w.engine.block(
+        &w.pair,
+        calg::engine::Block::Emptied("This calendar has been emptied at the other account.".into()),
+    );
+    w.svc.run_now(&cx("er1"), &w.conn).await.expect("run");
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+    let prev = w
+        .svc
+        .confirm_view(None, &w.conn, Intent::Review, Some(&w.pair))
+        .await
+        .expect("review");
+    w.svc
+        .execute_preview(&cx("er2"), None, &prev.id, None)
+        .await
+        .expect("execute");
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Live,
+        "approving a review for an emptied calendar stayed held"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rediscovery_of_a_vanished_calendar_notifies_activity_and_updates_grid_view() {
+    let w = world(
+        "svc_vanished_notify",
+        Settings {
+            interval: Duration::from_millis(100),
+            timers: true,
+            rediscover_every: 1,
+            ..Settings::default()
+        },
+    )
+    .await;
+    w.engine.set_discovered(calg::engine::Discovered {
+        ours: Vec::new(),
+        theirs: vec![calg::engine::DiscCal {
+            href: "/t/other/".into(),
+            name: "other".into(),
+        }],
+    });
+    w.svc.start().await.expect("start");
+    let mut stopped = false;
+    for _ in 0..40 {
+        if w.rec.pair(&w.pair).await.expect("pair").state == PairState::Stopped {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    w.svc.shutdown();
+    assert!(stopped, "rediscovery did not stop the vanished calendar");
+
+    let rows = w
+        .rec
+        .activity_after(&w.person, 0, 100, false)
+        .await
+        .expect("rows");
+    assert!(
+        rows.iter().any(|r| r.kind == Kind::State
+            && r.pair == Some(w.pair)
+            && r.title.contains("stopped")
+            && r.title.contains("gone")),
+        "vanished calendar produced no state activity row: {rows:?}"
+    );
+    let grid = include_str!("../web/src/Grid.svelte");
+    assert!(
+        grid.contains("p?.state === \"stopped\"")
+            && grid.contains("stopped: ")
+            && grid.contains("p.reason"),
+        "Grid.svelte must not show a stopped calendar as ticked and must display its reason"
+    );
+}

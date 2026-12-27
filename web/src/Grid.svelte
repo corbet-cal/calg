@@ -51,14 +51,15 @@
           <th scope="row">{cal.name}{#if cal.planned} <span class="tag">new</span>{/if}</th>
           {#each me.connections as c (c.id)}
             {@const p = pairOf(cal, c.id)}
-            {@const on = !!p && p.state !== "off"}
+            {@const stopped = p?.state === "stopped" && (c.state === "live" || !!p.reason)}
+            {@const on = !!p && p.state !== "off" && !stopped}
             {@const theirs = p?.theirs ? byId.get(p.theirs)?.name : null}
-            <td class:off={!on} class:held={p?.state === "held"}>
+            <td class:off={!on} class:held={p?.state === "held" || stopped}>
               <label>
                 <input
                   type="checkbox"
                   checked={on}
-                  disabled={p?.origin === "declared"}
+                  disabled={p?.origin === "declared" || stopped}
                   aria-label={label(cal, c.id)}
                   onchange={(e) => tick(cal, c.id, p, e.currentTarget.checked)}
                 />
@@ -75,6 +76,14 @@
               {#if p?.state === "held"}
                 <div class="warn small">paused: {p.reason}</div>
                 <button class="small" onclick={() => preview.open(`/api/pairs/${p.id}/review`)}>Look at it</button>
+              {:else if stopped && p}
+                <div class="warn small">stopped: {p.reason ?? "not running"}</div>
+                {#if c.state === "live"}
+                  <button class="small" onclick={() => preview.open(`/api/connections/${c.id}/resume`)}>Check and switch on again</button>
+                {/if}
+                {#if p.origin !== "declared"}
+                  <button class="small" onclick={() => tick(cal, c.id, p, false)}>Switch off</button>
+                {/if}
               {/if}
             </td>
           {/each}

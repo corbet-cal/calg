@@ -40,6 +40,7 @@ fn run_for(cal: &str, expect_base: bool) -> Run {
             expect_base,
         }],
         winner: Winner::Ours,
+        allow_empty: false,
     }
 }
 

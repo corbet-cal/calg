@@ -237,3 +237,54 @@ async fn the_engine_names_a_gone_sign_in_as_its_own_fault() {
         "the provider no longer accepts you"
     );
 }
+
+#[derive(Debug)]
+struct Pausing {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Bearer for Pausing {
+    fn token(&self) -> Pin<Box<dyn Future<Output = Result<Secret, BearerError>> + Send + '_>> {
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(Secret::new("fresh"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_write_stopped_during_bearer_renewal_never_leaves() {
+    let (base, seen) = server(204).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let b = Arc::new(Pausing {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let access = Access {
+        url: base.clone(),
+        start: Default::default(),
+        user: "ignored".into(),
+        secret: Secret::new("ignored"),
+        bearer: Some(b),
+    };
+    let mut g = dav::guarded(&access, stop.clone(), Arc::new(Tap::default()));
+    let url = format!("{base}/event.ics");
+
+    let task = tokio::spawn(async move { send(&mut g, "DELETE", &url).await });
+    entered.notified().await;
+    stop.store(true, Ordering::SeqCst);
+    release.notify_one();
+
+    let e = task.await.expect("join").expect_err("stopped");
+    assert!(matches!(e, GuardError::Stopped), "{e:?}");
+    assert!(
+        seen.lock().expect("lock").is_empty(),
+        "DELETE left after stop completed"
+    );
+}

@@ -1141,6 +1141,107 @@ impl Record {
         Ok(n == 1)
     }
 
+    /// Stops a connection, deletes all its previews, and stops its live/held pairs in one transaction.
+    /// Returns `true` when the connection was not already stopped.
+    pub async fn stop_connection(&self, id: &ConnectionId, by: &str) -> Res<bool> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        let row = tx
+            .query_opt(
+                "SELECT state FROM connection WHERE id = $1 FOR UPDATE",
+                &[&pid(*id)],
+            )
+            .await
+            .map_err(db_err)?;
+        if row.is_none() {
+            return Err(Refusal::not_found(format!("account {id}")));
+        }
+        tx.execute("DELETE FROM preview WHERE connection = $1", &[&pid(*id)])
+            .await
+            .map_err(db_err)?;
+        let n = tx
+            .execute(
+                "UPDATE connection SET state = 'stopped', state_at = now(), state_by = $2, reason = NULL \
+                 WHERE id = $1 AND state <> 'stopped'",
+                &[&pid(*id), &by],
+            )
+            .await
+            .map_err(db_err)?;
+        tx.execute(
+            "UPDATE pair SET state = 'stopped', reason = NULL \
+             WHERE connection = $1 AND state IN ('live', 'held')",
+            &[&pid(*id)],
+        )
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// Consumes a preview and activates its connection and pairs in one transaction under the connection lock.
+    /// Returns `None` if the connection changed state or the preview was already gone.
+    pub async fn activate_preview(
+        &self,
+        preview: &PreviewId,
+        connection: &ConnectionId,
+        expected: ConnectionState,
+        pairs: &[PairId],
+        by: &str,
+    ) -> Res<Option<(bool, Vec<PairId>)>> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db_err)?;
+        let row = tx
+            .query_opt(
+                "SELECT state FROM connection WHERE id = $1 FOR UPDATE",
+                &[&pid(*connection)],
+            )
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            return Err(Refusal::not_found(format!("account {connection}")));
+        };
+        let state: String = row.get(0);
+        if unword::<ConnectionState>(&state)? != expected {
+            return Ok(None);
+        }
+        let deleted = tx
+            .execute("DELETE FROM preview WHERE id = $1", &[&pid(*preview)])
+            .await
+            .map_err(db_err)?;
+        if deleted == 0 {
+            return Ok(None);
+        }
+        let conn_went_live = if expected != ConnectionState::Live {
+            tx.execute(
+                "UPDATE connection SET state = 'live', state_at = now(), state_by = $2, reason = NULL \
+                 WHERE id = $1",
+                &[&pid(*connection), &by],
+            )
+            .await
+            .map_err(db_err)?
+                == 1
+        } else {
+            false
+        };
+        let mut pairs_went_live = Vec::new();
+        for pair_id in pairs {
+            let n = tx
+                .execute(
+                    "UPDATE pair SET state = 'live', reason = NULL \
+                     WHERE id = $1 AND connection = $2 \
+                     AND state IN ('proposed', 'stopped', 'held') AND direction = 'both'",
+                    &[&pid(*pair_id), &pid(*connection)],
+                )
+                .await
+                .map_err(db_err)?;
+            if n == 1 {
+                pairs_went_live.push(*pair_id);
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some((conn_went_live, pairs_went_live)))
+    }
+
     /// What a Stop does to the pairs.
     pub async fn stop_pairs(&self, connection: &ConnectionId) -> Res<()> {
         let c = self.client().await?;
@@ -1180,7 +1281,7 @@ impl Record {
         let n = c
             .execute(
                 "UPDATE pair SET direction = $3, origin = $4, state = $5, reason = NULL, \
-                 recheck = recheck OR (direction = 'off' AND $3 = 'both' AND has_base) \
+                 recheck = recheck OR (direction = 'off' AND $3 = 'both') \
                  WHERE id = $1 AND state = $2",
                 &[
                     &pid(*id),
@@ -1199,7 +1300,7 @@ impl Record {
     pub async fn clear_pair_recheck(&self, id: &PairId) -> Res<()> {
         let c = self.client().await?;
         c.execute(
-            "UPDATE pair SET recheck = false WHERE id = $1",
+            "UPDATE pair SET recheck = false WHERE id = $1 AND state = 'live' AND direction = 'both'",
             &[&pid(*id)],
         )
         .await
@@ -1242,8 +1343,15 @@ impl Record {
         let c = self.client().await?;
         c.execute(
             "UPDATE pair SET origin = 'declared', why = $4, direction = $2, state = $3, \
-             recheck = recheck OR (direction = 'off' AND $2 = 'both' AND has_base) WHERE id = $1 AND state = $5",
-            &[&pid(*id), &word(&direction), &word(&state), &why, &word(&expected)],
+             reason = CASE WHEN $3 = 'off' THEN NULL ELSE reason END, \
+             recheck = recheck OR (direction = 'off' AND $2 = 'both') WHERE id = $1 AND state = $5",
+            &[
+                &pid(*id),
+                &word(&direction),
+                &word(&state),
+                &why,
+                &word(&expected),
+            ],
         )
         .await
         .map_err(db_err)?;
