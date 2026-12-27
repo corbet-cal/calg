@@ -63,8 +63,8 @@ async fn migrations_run_once_and_a_second_start_changes_nothing() {
         .expect("count")
         .get(0);
     assert_eq!(
-        n, 3,
-        "0001_record, 0002_sessions and 0003_grants, each once"
+        n, 4,
+        "0001_record, 0002_sessions, 0003_grants and 0004_recheck, each once"
     );
 }
 
