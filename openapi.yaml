@@ -21,8 +21,8 @@ info:
       never an error.
     - Writes need the session cookie and an `Origin` header equal to the page origin.
   license:
-    name: LGPL-3.0-or-later
-    identifier: LGPL-3.0-or-later
+    name: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+    identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 servers:
   - url: /
 security:
