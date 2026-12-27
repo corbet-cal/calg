@@ -164,6 +164,8 @@ pub struct PairRow {
     pub why: Option<String>,
     pub reason: Option<String>,
     pub has_base: bool,
+    /// Ticked again after it was off: any removal waits for the person.
+    pub recheck: bool,
 }
 
 impl PairRow {
@@ -183,7 +185,7 @@ impl PairRow {
 
 const PAIR_SELECT: &str = "SELECT p.id, p.person, p.connection, p.ours, c.url AS ours_url, c.name AS ours_name, \
      c.created AS ours_created, p.theirs_system, p.theirs_kind, p.theirs, p.theirs_name, p.direction, p.origin, \
-     p.state, p.why, p.reason, p.has_base FROM pair p JOIN calendar c ON c.id = p.ours";
+     p.state, p.why, p.reason, p.has_base, p.recheck FROM pair p JOIN calendar c ON c.id = p.ours";
 
 const CONN_SELECT: &str = "SELECT id, person, provider, login, state, state_at, state_by, reason, credential, url, key, \
      last_run_at, last_ok, last_error FROM connection";
@@ -250,6 +252,7 @@ fn pair_row(r: &Row) -> Res<PairRow> {
         why: r.get("why"),
         reason: r.get("reason"),
         has_base: r.get("has_base"),
+        recheck: r.get("recheck"),
     })
 }
 
@@ -278,6 +281,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0002_sessions.sql"),
     ),
     ("0003_grants", include_str!("../migrations/0003_grants.sql")),
+    (
+        "0004_recheck",
+        include_str!("../migrations/0004_recheck.sql"),
+    ),
 ];
 
 /// A person's sign-in with the identity provider as the record keeps it.
@@ -1090,18 +1097,110 @@ impl Record {
         Ok(())
     }
 
-    /// A tick: direction and origin, with the state it implies.
+    // The writes below name what they expect to find, in the statement that writes. Whoever decides on an
+    // older reading (a run, a preview, a tick) then cannot undo a Stop or an un-tick made in the meantime.
+
+    /// The connection's state changes only from `expected`; `false` when it was something else.
+    pub async fn set_connection_state_if(
+        &self,
+        id: &ConnectionId,
+        expected: ConnectionState,
+        state: ConnectionState,
+        by: &str,
+    ) -> Res<bool> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE connection SET state = $3, state_at = now(), state_by = $4, reason = NULL \
+                 WHERE id = $1 AND state = $2",
+                &[&pid(*id), &word(&expected), &word(&state), &by],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// The pair's state changes only from `expected` and only while its account is on. The share lock makes a
+    /// Stop that runs at the same moment wait, so it reads this pair afterwards.
+    pub async fn set_pair_state_if_on(
+        &self,
+        id: &PairId,
+        expected: PairState,
+        state: PairState,
+        reason: Option<&str>,
+    ) -> Res<bool> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE pair SET state = $3, reason = $4 WHERE id = $1 AND state = $2 AND EXISTS \
+                 (SELECT 1 FROM connection c WHERE c.id = pair.connection AND c.state = 'live' FOR SHARE)",
+                &[&pid(*id), &word(&expected), &word(&state), &reason],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// What a Stop does to the pairs.
+    pub async fn stop_pairs(&self, connection: &ConnectionId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair SET state = 'stopped', reason = NULL WHERE connection = $1 AND state IN ('live', 'held')",
+            &[&pid(*connection)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Run after a pair was written as live: if its account is not on (a Stop came in between), it is not live.
+    pub async fn settle_pair(&self, id: &PairId) -> Res<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE pair p SET state = CASE c.state WHEN 'proposed' THEN 'proposed' ELSE 'stopped' END \
+             FROM connection c WHERE p.id = $1 AND c.id = p.connection AND p.state = 'live' AND c.state <> 'live'",
+            &[&pid(*id)],
+        )
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// A tick: direction and origin, with the state it implies; `false` when the pair is no longer `expected`.
+    /// A pair that ran before and comes back from off is marked to be looked at before it removes anything.
     pub async fn set_pair_tick(
         &self,
         id: &PairId,
+        expected: PairState,
         direction: Direction,
         origin: Origin,
         state: PairState,
-    ) -> Res<()> {
+    ) -> Res<bool> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "UPDATE pair SET direction = $3, origin = $4, state = $5, reason = NULL, \
+                 recheck = recheck OR (direction = 'off' AND $3 = 'both' AND has_base) \
+                 WHERE id = $1 AND state = $2",
+                &[
+                    &pid(*id),
+                    &word(&expected),
+                    &word(&direction),
+                    &word(&origin),
+                    &word(&state),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    /// The pair ran through: nothing that piled up while it was off is left.
+    pub async fn clear_pair_recheck(&self, id: &PairId) -> Res<()> {
         let c = self.client().await?;
         c.execute(
-            "UPDATE pair SET direction = $2, origin = $3, state = $4, reason = NULL WHERE id = $1",
-            &[&pid(*id), &word(&direction), &word(&origin), &word(&state)],
+            "UPDATE pair SET recheck = false WHERE id = $1",
+            &[&pid(*id)],
         )
         .await
         .map_err(db_err)?;
@@ -1135,14 +1234,16 @@ impl Record {
     pub async fn redeclare_pair(
         &self,
         id: &PairId,
+        expected: PairState,
         direction: Direction,
         state: PairState,
         why: &str,
     ) -> Res<()> {
         let c = self.client().await?;
         c.execute(
-            "UPDATE pair SET origin = 'declared', why = $4, direction = $2, state = $3 WHERE id = $1",
-            &[&pid(*id), &word(&direction), &word(&state), &why],
+            "UPDATE pair SET origin = 'declared', why = $4, direction = $2, state = $3, \
+             recheck = recheck OR (direction = 'off' AND $2 = 'both' AND has_base) WHERE id = $1 AND state = $5",
+            &[&pid(*id), &word(&direction), &word(&state), &why, &word(&expected)],
         )
         .await
         .map_err(db_err)?;

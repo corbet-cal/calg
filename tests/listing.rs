@@ -58,6 +58,8 @@ struct Store {
     home: String,
     /// the server answers `DAV:sync-collection` (RFC 6578) and keeps the changes behind its tokens
     sync_collection: bool,
+    /// tokens of an older revision are refused (`DAV:valid-sync-token`)
+    expired_before: u64,
     /// a revision counter and every change under it: (revision, calendar address, file, deleted)
     rev: u64,
     changes: Vec<(u64, String, String, bool)>,
@@ -348,6 +350,14 @@ async fn handle(
                         .collect::<String>()
                 })
                 .and_then(|n| n.parse::<u64>().ok());
+            if since.is_some_and(|n| n < st.expired_before) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [("Content-Type", "application/xml")],
+                    "<D:error xmlns:D='DAV:'><D:valid-sync-token/></D:error>",
+                )
+                    .into_response();
+            }
             let mut r = String::new();
             match since {
                 None => {
@@ -1092,6 +1102,66 @@ async fn a_change_on_either_side_between_runs_still_goes_both_ways() {
     );
 
     // and the next run has nothing left to do
+    let r = engine.execute(&go(true), &gate).await.expect("quiet");
+    assert!(r.pairs[0].done.is_empty(), "{:?}", r.pairs[0].done);
+}
+
+#[tokio::test]
+async fn a_deletion_behind_an_expired_sync_token_is_still_carried_over() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    theirs.remove(T1, "e1.ics");
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.expired_before = st.rev;
+    }
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("after the gap");
+    assert!(matches!(r.pairs[0].outcome, Outcome::Done));
+    assert_eq!(ours.events(O1), ["e2.ics"], "{:?}", r.pairs[0].done);
+}
+
+#[tokio::test]
+async fn a_change_over_a_meeting_the_server_schedules_leaves_its_organiser_alone() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let meeting = |summary: &str| {
+        ics("m1", summary).replace(
+            "END:VEVENT",
+            "ORGANIZER:mailto:alice@example.org\r\nATTENDEE:mailto:carol@guest.example\r\nEND:VEVENT",
+        )
+    };
+    // made on our server, as the person's own client writes it
+    ours.put(O1, "m1.ics", &meeting("Board"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    theirs.put(T1, "m1.ics", &meeting("Board moved"));
+    engine.execute(&go(true), &gate).await.expect("change");
+    let written = ours.state.lock().expect("lock").cals[0].1.items["m1.ics"]
+        .1
+        .clone();
+    assert!(written.contains("Board moved"), "{written}");
+    assert!(written.contains("\r\nORGANIZER:mailto:alice"), "{written}");
+    assert!(
+        written.contains("ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:carol"),
+        "{written}"
+    );
     let r = engine.execute(&go(true), &gate).await.expect("quiet");
     assert!(r.pairs[0].done.is_empty(), "{:?}", r.pairs[0].done);
 }

@@ -131,6 +131,9 @@ pub struct PairPlan {
     pub ops: Vec<Planned>,
     /// How many events our calendar holds (for the percent half of the removal limit), when known.
     pub our_items: Option<usize>,
+    /// The same for the calendar of theirs.
+    #[serde(default)]
+    pub their_items: Option<usize>,
     /// The pair ran before but its status file is gone: the plan treats everything as new (it shows in the
     /// preview); a run executes such a pair only when it may start again (`Run::pair.expect_base` false).
     pub base_missing: bool,
@@ -285,6 +288,7 @@ struct ScriptState {
     failing: BTreeMap<String, String>,
     discovered: Discovered,
     our_items: Option<usize>,
+    their_items: Option<usize>,
     base: BTreeSet<PairId>,
     blocked: BTreeMap<PairId, Block>,
     executed: Vec<(ConnectionId, usize)>,
@@ -316,6 +320,9 @@ impl Scripted {
     }
     pub fn set_our_items(&self, n: Option<usize>) {
         self.inner.lock().expect("lock").our_items = n;
+    }
+    pub fn set_their_items(&self, n: Option<usize>) {
+        self.inner.lock().expect("lock").their_items = n;
     }
     /// A pair's status file is gone: `expect_base` pairs block.
     pub fn lose_base(&self, pair: &PairId) {
@@ -359,6 +366,7 @@ impl Engine for Scripted {
                     .cloned()
                     .collect(),
                 our_items: s.our_items,
+                their_items: s.their_items,
                 base_missing: p.expect_base && !s.base.contains(&p.pair),
                 blocked: s.blocked.get(&p.pair).cloned(),
             })

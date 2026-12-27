@@ -41,6 +41,7 @@
   {#if p}
     <h2 id="pv-title">{heading}</h2>
     <p class="muted">Nothing has changed yet. This is what will happen:</p>
+    {#if p.intent === "review"}<p class="muted">A calendar waits here when events would be removed, on our server or on {provider}: more than your limit, or any at all after it was un-ticked and ticked again.</p>{/if}
     {#if app.stale}<p class="banner">Something changed while you were reading. Please read it again before you press Do it.</p>{/if}
 
     <table class="list">

@@ -166,8 +166,9 @@ pub async fn reconcile(
     for p in &pairs {
         let gone = !urls.contains(&p.theirs.value);
         if gone && !seen.theirs.is_empty() && matches!(p.state, PairState::Live | PairState::Held) {
-            rec.set_pair_state(
+            rec.set_pair_state_if_on(
                 &p.id,
+                p.state,
                 PairState::Stopped,
                 Some("the calendar is gone at the provider; nothing was removed"),
             )
@@ -233,8 +234,10 @@ pub async fn reconcile(
                     } else {
                         state
                     };
-                    rec.redeclare_pair(&p.id, dp.direction, state, &dp.why)
+                    rec.redeclare_pair(&p.id, p.state, dp.direction, state, &dp.why)
                         .await?;
+                    // `conn` was read before the servers were asked: a Stop may have come since
+                    rec.settle_pair(&p.id).await?;
                 }
             }
             None => {
@@ -254,7 +257,8 @@ pub async fn reconcile(
                     )
                     .await?;
                 kept.push(new.id);
-                if state == PairState::Live {
+                rec.settle_pair(&new.id).await?;
+                if rec.pair(&new.id).await?.state == PairState::Live {
                     out.declared_live.push(new.id);
                 }
             }

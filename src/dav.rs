@@ -42,6 +42,8 @@ pub struct Tap {
     requests: AtomicU64,
     busy: AtomicBool,
     retry_after: Mutex<Option<Duration>>,
+    /// How often a server turned down a `sync-collection` report (an expired sync token).
+    pub refused_tokens: AtomicU64,
 }
 
 impl Tap {
@@ -155,17 +157,17 @@ where
                 HeaderValue::from_static("F"),
             );
         }
+        // the library answers a refused token by asking again without one, and that answer names no deletions:
+        // the refusal is noted here, where it can still be seen (`Mailsafe::changed_since`)
+        let sync = req.method().as_str() == "REPORT" && req.body().contains("sync-collection");
         let tap = self.tap.clone();
         match &self.auth {
             Login::Fixed(h) => {
                 req.headers_mut().insert(header::AUTHORIZATION, h.clone());
                 let fut = self.inner.call(req);
                 Box::pin(async move {
-                    settle(
-                        fut.await.map_err(|e| GuardError::Http(Box::new(e)))?,
-                        &tap,
-                        None,
-                    )
+                    let resp = fut.await.map_err(|e| GuardError::Http(Box::new(e)))?;
+                    settle(resp, &tap, None, sync)
                 })
             }
             Login::Bearer(source) => {
@@ -189,7 +191,7 @@ where
                         .call(req)
                         .await
                         .map_err(|e| GuardError::Http(Box::new(e)))?;
-                    settle(resp, &tap, Some(&*source))
+                    settle(resp, &tap, Some(&*source), sync)
                 })
             }
         }
@@ -202,8 +204,12 @@ fn settle<B>(
     resp: Response<B>,
     tap: &Tap,
     bearer: Option<&dyn Bearer>,
+    sync: bool,
 ) -> Result<Response<B>, GuardError> {
     let status = resp.status().as_u16();
+    if sync && matches!(status, 403 | 409 | 412) {
+        tap.refused_tokens.fetch_add(1, Ordering::Relaxed);
+    }
     if status == 401
         && let Some(b) = bearer
     {

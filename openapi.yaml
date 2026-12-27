@@ -206,7 +206,7 @@ paths:
       operationId: reviewPair
       summary: Preview a held pair (changes nothing)
       description: |
-        A pair is `held` when a run would remove more on our side than the person's rule allows.
+        A pair is `held` when a run would remove more on either side than the person's rule allows.
         The preview shows exactly those removals; executing it lets the pair go on.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
@@ -397,9 +397,10 @@ components:
         hold_rule:
           type: object
           description: |
-            A pair is held when a run would remove more events than `max_removals` on our side, or more than
-            `max_percent` of the calendar when the calendar holds at least 20 events (one removal in a small
-            calendar never holds a pair).
+            A pair is held when a run would remove more events than `max_removals` on one side (our server or
+            the outside account), or more than `max_percent` of that side's calendar when it holds at least 20
+            events (one removal in a small calendar never holds a pair). A pair un-ticked and ticked again is
+            held by any removal until it has run through once.
           required: [max_removals, max_percent]
           properties:
             max_removals: { type: integer, example: 10 }

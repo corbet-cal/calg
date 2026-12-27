@@ -6,7 +6,9 @@
 //! people about every copy. The rule, proven by `tests/e2e` against Stalwart with a mail sink:
 //!
 //! * every event calg writes to EITHER side carries `SCHEDULE-AGENT=CLIENT` on every `ATTENDEE` and on the
-//!   `ORGANIZER` line (the server does not schedule for it): this module, the wrapper around the storage;
+//!   `ORGANIZER` line (the server does not schedule for it): this module, the wrapper around the storage.
+//!   One exception: a change over an event the server already schedules leaves its `ORGANIZER` as it is
+//!   (see `update_item`);
 //! * every DELETE carries `Schedule-Reply: F`: `dav::Guard`.
 //!
 //! The wrapper rewrites on reading too, so both sides' copies are compared in the same form: an event the
@@ -17,7 +19,10 @@
 //! The rewrite is idempotent and touches nothing else: an event with no attendee and no organiser is
 //! returned unchanged, and the `ATTENDEE` of a `VALARM` (an e-mail reminder) is left alone.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, atomic::Ordering},
+};
 
 use async_trait::async_trait;
 use vstorage::{
@@ -30,6 +35,8 @@ use vstorage::{
     property::Property,
     watch::StorageMonitor,
 };
+
+use crate::dav::Tap;
 
 const PARAM: &str = "SCHEDULE-AGENT";
 
@@ -124,6 +131,42 @@ fn rewrite(line: &str) -> Option<String> {
 /// The event text with `SCHEDULE-AGENT=CLIENT` on every attendee and the organiser. Unchanged text comes back
 /// borrowed.
 pub fn schedule_agent_client(ics: &str) -> Cow<'_, str> {
+    map_people(ics, |_, line| rewrite(line))
+}
+
+/// Whether the server holds this event as one it schedules itself: an organiser line without `CLIENT`.
+fn server_scheduled(ics: &str) -> bool {
+    let mut found = false;
+    map_people(ics, |organizer, line| {
+        found |= organizer && rewrite(line).is_some();
+        None
+    });
+    found
+}
+
+/// The organiser lines without any `SCHEDULE-AGENT`; the attendees are left as they are.
+fn organizer_scheduled_by_server(ics: &str) -> Cow<'_, str> {
+    map_people(ics, |organizer, line| {
+        if !organizer {
+            return None;
+        }
+        let (head, value) = split_line(line)?;
+        let parts = split_params(head);
+        let kept: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|p| {
+                !p.split_once('=')
+                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case(PARAM))
+            })
+            .collect();
+        (kept.len() != parts.len()).then(|| format!("{}:{value}", kept.join(";")))
+    })
+}
+
+/// Every `ORGANIZER` and `ATTENDEE` line of the events (not of alarms), unfolded, replaced by what `change`
+/// gives for it (`true`: the organiser).
+fn map_people(ics: &str, mut change: impl FnMut(bool, &str) -> Option<String>) -> Cow<'_, str> {
     let eol = if ics.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<&str> = ics.split(eol).collect();
     let trailing = lines.last().is_some_and(|l| l.is_empty());
@@ -150,8 +193,12 @@ pub fn schedule_agent_client(ics: &str) -> Cow<'_, str> {
         let named = |n: &str| {
             upper.starts_with(n) && matches!(upper.as_bytes().get(n.len()), Some(b';' | b':'))
         };
-        let target = alarm == 0 && (named("ATTENDEE") || named("ORGANIZER"));
-        match target.then(|| rewrite(&unfold(&lines[i..j]))).flatten() {
+        let organizer = named("ORGANIZER");
+        let target = alarm == 0 && (organizer || named("ATTENDEE"));
+        match target
+            .then(|| change(organizer, &unfold(&lines[i..j])))
+            .flatten()
+        {
             Some(new) => {
                 changed = true;
                 fold(&new, eol, &mut out);
@@ -193,16 +240,22 @@ fn safe(item: &Item) -> Item {
 pub struct Mailsafe {
     inner: Arc<dyn Storage>,
     pin: Option<String>,
+    tap: Arc<Tap>,
 }
 
 impl Mailsafe {
-    pub fn wrap(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
-        Arc::new(Mailsafe { inner, pin: None })
+    pub fn wrap(inner: Arc<dyn Storage>, tap: Arc<Tap>) -> Arc<dyn Storage> {
+        Arc::new(Mailsafe {
+            inner,
+            pin: None,
+            tap,
+        })
     }
 
     /// The wrapper of a pair's side: discovery finds only `href`.
-    pub fn pinned(inner: Arc<dyn Storage>, href: &str) -> Arc<dyn Storage> {
+    pub fn pinned(inner: Arc<dyn Storage>, href: &str, tap: Arc<Tap>) -> Arc<dyn Storage> {
         Arc::new(Mailsafe {
+            tap,
             inner,
             pin: Some(href.to_owned()),
         })
@@ -259,7 +312,13 @@ impl Storage for Mailsafe {
         collection: &str,
         since_state: Option<&str>,
     ) -> Result<CollectionChanges> {
-        self.inner.changed_since(collection, since_state).await
+        let refused = self.tap.refused_tokens.load(Ordering::Relaxed);
+        let changes = self.inner.changed_since(collection, since_state).await?;
+        // the token had expired: what was deleted in the meantime is in no answer, so read in full and compare
+        if self.tap.refused_tokens.load(Ordering::Relaxed) != refused {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        Ok(changes)
     }
     async fn get_item(&self, href: &str) -> Result<(Item, Etag)> {
         let (item, etag) = self.inner.get_item(href).await?;
@@ -288,7 +347,18 @@ impl Storage for Mailsafe {
         self.inner.create_item(collection, &safe(item), opts).await
     }
     async fn update_item(&self, href: &str, etag: &Etag, item: &Item) -> Result<Etag> {
-        self.inner.update_item(href, etag, &safe(item)).await
+        // Over an event the server schedules itself (made on that server, not by calg), `CLIENT` on the
+        // organiser makes Stalwart mail every guest a CANCEL. There the organiser stays as it is and only
+        // the attendees say `CLIENT`: no mail, and the next change is silent too. A deletion needs nothing
+        // of this (`Schedule-Reply: F` keeps it silent).
+        let (stored, _) = self.inner.get_item(href).await?;
+        let mut item = safe(item);
+        if server_scheduled(stored.as_str())
+            && let Cow::Owned(s) = organizer_scheduled_by_server(item.as_str())
+        {
+            item = Item::from(s);
+        }
+        self.inner.update_item(href, etag, &item).await
     }
     async fn delete_item(&self, href: &str, etag: &Etag) -> Result<()> {
         self.inner.delete_item(href, etag).await

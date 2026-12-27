@@ -495,7 +495,7 @@ impl VEngine {
         let raw: Arc<dyn Storage> = Arc::new(raw);
         // the mail rule: every read and write of an item passes the wrapper (E8)
         Ok(Side1 {
-            store: Mailsafe::wrap(raw.clone()),
+            store: Mailsafe::wrap(raw.clone(), tap.clone()),
             raw,
             whence: Whence {
                 access: access.clone(),
@@ -755,8 +755,8 @@ impl VEngine {
                 .map(Arc::new)
         };
         // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
-        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href);
-        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href);
+        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone());
+        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone());
         let pair = Self::storage_pair(a.clone(), b.clone(), pr, ours_href, theirs_href);
         let mut stream = Plan::new(pair.clone(), status.clone())
             .await
@@ -794,6 +794,13 @@ impl VEngine {
             .any(|o| o.op == Op::Remove && o.flow == Flow::In)
         {
             plan.our_items = sides.a.list_items(ours_href).await.ok().map(|v| v.len());
+        }
+        if plan
+            .ops
+            .iter()
+            .any(|o| o.op == Op::Remove && o.flow == Flow::Out)
+        {
+            plan.their_items = sides.b.list_items(theirs_href).await.ok().map(|v| v.len());
         }
         Ok(Planned1 {
             a,

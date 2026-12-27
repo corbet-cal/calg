@@ -606,3 +606,292 @@ async fn push_off_holds_no_stream() {
     assert_eq!(j.sessions(), 0, "the server was never asked");
     w.svc.shutdown();
 }
+
+// ---- a Stop, an un-tick and the removal limit against what runs at the same time -------------------------
+
+/// Does something in the middle of a call: the service asks for the endpoints after it has read the account and
+/// before it plans, and for the declaration after it has asked the servers and before it writes.
+#[derive(Default)]
+struct Meanwhile {
+    stop: std::sync::Mutex<Option<ConnectionId>>,
+    svc: std::sync::OnceLock<Service<Arc<Scripted>, Hook>>,
+    declared: std::sync::Mutex<Option<calg::decl::ExternalDecl>>,
+}
+
+impl Meanwhile {
+    async fn stop_now(&self) {
+        let armed = self.stop.lock().expect("lock").take();
+        if let (Some(conn), Some(svc)) = (armed, self.svc.get()) {
+            svc.stop(&cx("meanwhile"), None, &conn).await.expect("stop");
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Hook(Arc<Meanwhile>);
+
+impl std::ops::Deref for Hook {
+    type Target = Meanwhile;
+    fn deref(&self) -> &Meanwhile {
+        &self.0
+    }
+}
+
+impl Wiring for Hook {
+    async fn endpoints(
+        &self,
+        person: &str,
+        conn: &calg::record::ConnRow,
+    ) -> Result<calg::engine::Endpoints, calg::service::EndpointError> {
+        if self.declared.lock().expect("lock").is_none() {
+            self.stop_now().await;
+        }
+        NoServers.endpoints(person, conn).await
+    }
+    fn home(&self, person: &str) -> String {
+        NoServers.home(person)
+    }
+    fn declared(&self, _: &str, _: &calg::record::ConnRow) -> Option<calg::decl::ExternalDecl> {
+        let declared = self.declared.lock().expect("lock").clone();
+        if declared.is_some() {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.stop_now());
+            });
+        }
+        declared
+    }
+}
+
+async fn meanwhile_world(db: &str) -> (W<Hook>, Hook) {
+    let hook = Hook::default();
+    let w = world_with(db, quiet(), hook.clone()).await;
+    let _ = hook.svc.set(w.svc.clone());
+    (w, hook)
+}
+
+/// The preview is carried out and Stop is pressed while the fresh plan is made.
+async fn stop_wins(w: &W<Hook>, hook: &Meanwhile) {
+    let prev = w
+        .svc
+        .confirm_view(None, &w.conn, Intent::Resume, None)
+        .await
+        .expect("resume preview");
+    *hook.stop.lock().expect("lock") = Some(w.conn);
+    let done = w
+        .svc
+        .execute_preview(&cx("late"), None, &prev.id, None)
+        .await;
+    assert!(done.is_err(), "the Stop must win");
+    let conn = w.rec.connection(&w.conn).await.expect("conn");
+    assert_eq!(conn.state, ConnectionState::Stopped);
+    let pair = w.rec.pair(&w.pair).await.expect("pair");
+    assert_ne!(pair.state, PairState::Live);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_pressed_while_a_resume_preview_is_carried_out_wins() {
+    let (w, hook) = meanwhile_world("svc_stop_resume").await;
+    w.svc.stop(&cx("s1"), None, &w.conn).await.expect("stop");
+    stop_wins(&w, &hook).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_pressed_while_a_paused_pair_is_let_go_on_wins() {
+    let (w, hook) = meanwhile_world("svc_stop_held").await;
+    w.rec
+        .set_pair_state(&w.pair, PairState::Held, Some("waits"))
+        .await
+        .expect("held");
+    stop_wins(&w, &hook).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_pair_found_while_stop_is_pressed_does_not_go_live() {
+    let (w, hook) = meanwhile_world("svc_stop_declared").await;
+    w.engine.set_discovered(calg::engine::Discovered {
+        ours: Vec::new(),
+        theirs: vec![calg::engine::DiscCal {
+            href: "/t/home/".into(),
+            name: "home".into(),
+        }],
+    });
+    let ext = calg::decl::ExternalDecl {
+        pairs: vec![calg::decl::DeclaredPair {
+            ours: "home".into(),
+            theirs: "home".into(),
+            direction: Direction::Both,
+            why: "test".into(),
+        }],
+        ..serde_json::from_value(serde_json::json!({ "provider": "caldav", "login": "alice" }))
+            .expect("declaration")
+    };
+    *hook.declared.lock().expect("lock") = Some(ext);
+    *hook.stop.lock().expect("lock") = Some(w.conn);
+    w.svc.refresh(&w.conn).await.expect("refresh");
+    let pairs = w.rec.pairs_of(&w.conn).await.expect("pairs");
+    assert!(pairs.len() == 2);
+    assert!(
+        pairs.iter().all(|p| p.state != PairState::Live),
+        "{pairs:?}"
+    );
+}
+
+fn removals_out(w: &W, n: usize) -> Vec<Planned> {
+    (0..n)
+        .map(|i| op(w.pair, &format!("o{i}"), Flow::Out, Op::Remove, "gone"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removals_in_the_outside_account_are_limited_by_number_and_percent() {
+    let w = world("svc_limit_out", quiet()).await;
+    w.engine.seed(&w.conn, removals_out(&w, 11));
+    let r = w.svc.run_now(&cx("o1"), &w.conn).await.expect("run");
+    assert!(r.rows.is_empty(), "nothing was removed there");
+    let pair = w.rec.pair(&w.pair).await.expect("pair");
+    assert_eq!(pair.state, PairState::Held);
+    let why = pair.reason.expect("reason");
+    assert!(why.contains("in the outside account"), "{why}");
+
+    let w = world("svc_percent_out", quiet()).await;
+    w.engine.set_our_items(Some(1000));
+    w.engine.set_their_items(Some(20));
+    w.engine.seed(&w.conn, removals_out(&w, 3));
+    w.svc.run_now(&cx("o2"), &w.conn).await.expect("run");
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_ticked_again_removes_nothing_without_a_preview() {
+    let w = world("svc_retick", quiet()).await;
+    w.engine
+        .seed(&w.conn, vec![op(w.pair, "a", Flow::In, Op::Add, "first")]);
+    w.svc.run_now(&cx("t1"), &w.conn).await.expect("run");
+    for d in [Direction::Off, Direction::Both] {
+        w.svc
+            .tick(&cx("tick"), None, &w.pair, d)
+            .await
+            .expect("tick");
+    }
+    // one removal, far under the limit, piled up while the pair was off
+    w.engine.seed(&w.conn, removals_out(&w, 1));
+    let r = w.svc.run_now(&cx("t2"), &w.conn).await.expect("run");
+    assert!(r.rows.is_empty());
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+    // the person looks and says yes; afterwards a single removal is carried over as usual
+    w.engine.seed(&w.conn, removals_out(&w, 1));
+    let prev = w
+        .svc
+        .confirm_view(None, &w.conn, Intent::Review, Some(&w.pair))
+        .await
+        .expect("review");
+    let (_, r) = w
+        .svc
+        .execute_preview(&cx("t3"), None, &prev.id, None)
+        .await
+        .expect("execute");
+    assert_eq!(r.rows.len(), 1);
+    w.engine.seed(&w.conn, removals_out(&w, 1));
+    let r = w.svc.run_now(&cx("t4"), &w.conn).await.expect("run");
+    assert_eq!(r.rows.len(), 1);
+}
+
+/// The scripted engine, with an un-tick that arrives right after a pair's batch was let through.
+struct Unticking {
+    inner: Arc<Scripted>,
+    pair: Arc<std::sync::Mutex<Option<PairId>>>,
+    svc: Arc<std::sync::OnceLock<Service<Unticking, NoServers>>>,
+}
+
+struct Hooked<'a> {
+    gate: &'a dyn calg::engine::Gate,
+    engine: &'a Unticking,
+}
+
+impl calg::engine::Gate for Hooked<'_> {
+    fn stopped(&self) -> bool {
+        self.gate.stopped()
+    }
+    fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.gate.stop_flag()
+    }
+    fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
+        let decision = self.gate.decide(plan);
+        let armed = self.engine.pair.lock().expect("lock").take();
+        if let (Some(pair), Some(svc)) = (armed, self.engine.svc.get()) {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(svc.tick(&cx("untick"), None, &pair, Direction::Off))
+                    .expect("untick");
+            });
+        }
+        decision
+    }
+}
+
+impl calg::engine::Engine for Unticking {
+    async fn discover(
+        &self,
+        e: &calg::engine::Endpoints,
+    ) -> Result<calg::engine::Discovered, EngineError> {
+        self.inner.discover(e).await
+    }
+    async fn plan(
+        &self,
+        run: &calg::engine::Run,
+    ) -> Result<Vec<calg::engine::PairPlan>, EngineError> {
+        self.inner.plan(run).await
+    }
+    async fn execute(
+        &self,
+        run: &calg::engine::Run,
+        gate: &dyn calg::engine::Gate,
+    ) -> Result<calg::engine::Report, EngineError> {
+        let hooked = Hooked { gate, engine: self };
+        self.inner.execute(run, &hooked).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_un_ticked_while_it_is_being_written_stops_there() {
+    let w = world("svc_untick_run", quiet()).await;
+    let armed = Arc::new(std::sync::Mutex::new(None));
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let engine = Unticking {
+        inner: w.engine.clone(),
+        pair: armed.clone(),
+        svc: slot.clone(),
+    };
+    let svc = Service::new(w.rec.clone(), engine, NoServers, quiet());
+    let _ = slot.set(svc.clone());
+    w.engine
+        .seed(&w.conn, vec![op(w.pair, "a", Flow::In, Op::Add, "first")]);
+    *armed.lock().expect("lock") = Some(w.pair);
+    let r = svc.run_now(&cx("u1"), &w.conn).await.expect("run");
+    assert!(r.rows.is_empty(), "written after the un-tick: {:?}", r.rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_does_not_cut_short_the_wait_the_server_asked_for() {
+    let settings = Settings {
+        interval: Duration::from_millis(100),
+        ..Settings::default()
+    };
+    let w = world("svc_retry_after", settings).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.engine.set_backoff(Some(Duration::from_secs(30)));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let runs = w.engine.executed().len();
+    for _ in 0..5 {
+        w.svc.kick(&w.conn);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(w.engine.executed().len(), runs, "a kick ran into the wait");
+    w.svc.shutdown();
+}
