@@ -13,13 +13,13 @@ use std::{
 use cal::convention::agent::Context;
 use cal::convention::envelope::{Actor, Cause};
 use cal::convention::external::External;
-use cal::slots::g::{Candidate, Flow, Op, Planned, Provider};
+use cal::slots::g::{Candidate, ConnectionState, Flow, Op, PairState, Planned, Provider};
 use calg::auth::{Auth, Oidc};
 use calg::engine::Scripted;
 use calg::grants::Grants;
 use calg::http::{self, App};
 use calg::record::Record;
-use calg::service::{EndpointError, NoServers, Service, Settings, Wiring};
+use calg::service::{EndpointError, Intent, NoServers, Service, Settings, Wiring};
 use serde_json::{Value, json};
 
 fn cx(key: &str) -> Context {
@@ -1082,4 +1082,245 @@ async fn the_sign_in_keeps_the_persons_own_sign_in_sealed_and_the_page_says_when
         .expect("row")
         .sealed;
     assert_eq!(before, after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_event_is_shown_in_me_and_grid_once_until_resolved() {
+    let w = world("http_held_event").await;
+    let alice = w.rec.person("alice").await.expect("person");
+    let cal = w
+        .rec
+        .add_our_calendar(&alice, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal");
+    let conn = w
+        .svc
+        .propose(
+            &cx("he1"),
+            &alice,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![Candidate {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let pair = w.rec.pairs_of(&conn.id).await.expect("pairs")[0].id;
+    let prev = w
+        .svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    w.svc
+        .execute_preview(
+            &cx("he2"),
+            None,
+            &prev.id,
+            Some(calg::engine::Winner::Ours),
+        )
+        .await
+        .expect("execute");
+
+    let cookie = sign_in(&w).await;
+    let hh = h(&cookie, &w.base);
+
+    let msg = "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead";
+    w.engine.fail("m1", msg);
+    w.engine
+        .seed(&conn.id, vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")]);
+    w.svc.run_now(&cx("he3"), &conn.id).await.expect("run");
+
+    // Failing again updates the same single row.
+    w.engine.seed(&conn.id, vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")]);
+    w.svc.run_now(&cx("he4"), &conn.id).await.expect("run2");
+
+    let me = call("GET", format!("{}/api/me", w.base), hh.clone(), None)
+        .await
+        .json();
+    let held = me["pairs"][0]["held_events"]
+        .as_array()
+        .expect("held_events array in /api/me");
+    assert_eq!(held.len(), 1, "{me}");
+    assert_eq!(held[0]["uid"], "m1");
+    assert_eq!(held[0]["title"], "Board");
+
+    let act = call("GET", format!("{}/api/activity", w.base), hh.clone(), None)
+        .await
+        .json();
+    let errs: Vec<_> = act
+        .as_array()
+        .expect("activity")
+        .iter()
+        .filter(|r| r["op"] == "error" && r["uid"] == "m1")
+        .collect();
+    assert_eq!(errs.len(), 1, "one row per held event: {errs:?}");
+
+    let grid = include_str!("../web/src/Grid.svelte");
+    assert!(
+        grid.contains("held_events"),
+        "Grid.svelte must render held_events"
+    );
+
+    // Once a non-skipped run succeeds with neither side failing on m1, it clears.
+    w.engine.heal("m1");
+    w.svc.run_now(&cx("he5"), &conn.id).await.expect("run3");
+    let me2 = call("GET", format!("{}/api/me", w.base), hh.clone(), None)
+        .await
+        .json();
+    let held2 = me2["pairs"][0]
+        .get("held_events")
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert_eq!(held2, 0, "held event should clear after resolution: {me2}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_resume_only_previews_and_resumes_that_one_pair_and_page_texts_match_reason() {
+    let w = world("http_pair_resume").await;
+    let alice = w.rec.person("alice").await.expect("person");
+    let mut cals = Vec::new();
+    for name in ["stopped_cal", "held_cal", "prop_cal"] {
+        cals.push(
+            w.rec
+                .add_our_calendar(&alice, name, &format!("/cal/alice/{name}/"), "own", true)
+                .await
+                .expect("cal"),
+        );
+    }
+    let conn = w
+        .svc
+        .propose(
+            &cx("pr1"),
+            &alice,
+            Provider::Caldav,
+            "alice",
+            None,
+            cals.iter()
+                .map(|c| Candidate {
+                    ours: c.id,
+                    theirs: External::new("caldav", "calendar", &format!("/t/{}/", c.name))
+                        .expect("ext"),
+                })
+                .collect(),
+        )
+        .await
+        .expect("propose");
+    let pairs = w.rec.pairs_of(&conn.id).await.expect("pairs");
+    let p_stopped = pairs
+        .iter()
+        .find(|p| p.ours_name == "stopped_cal")
+        .unwrap()
+        .id;
+    let p_held = pairs.iter().find(|p| p.ours_name == "held_cal").unwrap().id;
+    let p_prop = pairs.iter().find(|p| p.ours_name == "prop_cal").unwrap().id;
+
+    w.rec
+        .set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+    w.rec
+        .set_connection_run(&conn.id, None)
+        .await
+        .expect("last_run_at");
+    w.rec
+        .set_pair_state(&p_stopped, PairState::Stopped, Some("status file missing"))
+        .await
+        .expect("stopped");
+    w.rec
+        .set_pair_state(&p_held, PairState::Held, Some("too many removals"))
+        .await
+        .expect("held");
+    w.rec
+        .set_pair_state(&p_prop, PairState::Proposed, None)
+        .await
+        .expect("proposed");
+
+    let cookie = sign_in(&w).await;
+    let hh = h(&cookie, &w.base);
+
+    let r = call(
+        "POST",
+        format!("{}/api/pairs/{p_stopped}/resume", w.base),
+        hh.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let pv = r.json();
+    let p_list = pv["pairs"].as_array().expect("pairs");
+    assert_eq!(p_list.len(), 1, "must preview only the clicked pair: {pv}");
+    assert_eq!(p_list[0]["pair"], p_stopped.to_string());
+
+    let pid = pv["id"].as_str().expect("id");
+    let r = call(
+        "POST",
+        format!("{}/api/previews/{pid}/execute", w.base),
+        hh.clone(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        w.rec.pair(&p_stopped).await.expect("p_stopped").state,
+        PairState::Live
+    );
+    assert_eq!(
+        w.rec.pair(&p_held).await.expect("p_held").state,
+        PairState::Held
+    );
+    assert_eq!(
+        w.rec.pair(&p_prop).await.expect("p_prop").state,
+        PairState::Proposed
+    );
+
+    // Conflict on a review of an already-run connection must not claim "This is the first time".
+    let mut conflict = plan(&p_held.to_string(), "cf1", Flow::Out, Op::Conflict, "Board");
+    conflict.detail = "SUMMARY:Board (theirs)".into();
+    w.engine.seed(&conn.id, vec![conflict]);
+    let rv = call(
+        "POST",
+        format!("{}/api/pairs/{p_held}/review", w.base),
+        hh.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(rv.status, 200, "{}", rv.body);
+    let rvid = rv.json()["id"].as_str().expect("id").to_owned();
+    let exec_err = call(
+        "POST",
+        format!("{}/api/previews/{rvid}/execute", w.base),
+        hh.clone(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(exec_err.status, 400, "{}", exec_err.body);
+    assert!(
+        !exec_err.body.contains("This is the first time"),
+        "misleading first-time error on review: {}",
+        exec_err.body
+    );
+
+    let grid = include_str!("../web/src/Grid.svelte");
+    assert!(
+        grid.contains("/api/pairs/${p.id}/resume")
+            && !grid.contains("/api/connections/${c.id}/resume"),
+        "Grid.svelte must resume only the clicked pair"
+    );
+    let dlg = include_str!("../web/src/PreviewDialog.svelte");
+    assert!(
+        !dlg.contains("A calendar waits here when events would be removed"),
+        "PreviewDialog.svelte still contains false removals-only explanation"
+    );
+    assert!(
+        dlg.contains("isFirst") && dlg.contains("Changed on both sides: which version should be kept?"),
+        "PreviewDialog.svelte must distinguish first-time from later conflict winner prompt"
+    );
+    assert!(
+        dlg.contains("stopped:"),
+        "PreviewDialog.svelte must label stopped calendars as stopped, not paused"
+    );
 }

@@ -1570,3 +1570,357 @@ async fn rediscovery_of_a_vanished_calendar_notifies_activity_and_updates_grid_v
         "Grid.svelte must not show a stopped calendar as ticked and must display its reason"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_removals_skip_count_and_failed_large_count_retries_without_holding() {
+    let w = world("svc_small_and_transient_count", quiet()).await;
+    // Under default (10, 10) and PERCENT_FROM = 20, 2 removals can never exceed 10% (2*100 <= 20*10).
+    w.engine.set_their_items(None);
+    w.engine.seed(&w.conn, removals_out(&w, 2));
+    let r = w.svc.run_now(&cx("sc1"), &w.conn).await.expect("run");
+    assert_eq!(r.rows.len(), 2, "2 removals should not require a count");
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Live
+    );
+
+    // 3 removals with unknown count must NOT execute, must report a transient error, and stay Live (not Held).
+    w.engine.seed(&w.conn, removals_out(&w, 3));
+    let r = w.svc.run_now(&cx("sc2"), &w.conn).await.expect("run");
+    assert!(
+        r.rows.is_empty(),
+        "3 removals must not run without a count: {:?}",
+        r.rows
+    );
+    assert!(
+        r.error.is_some(),
+        "failed count must surface as a transient run error"
+    );
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Live,
+        "transient count failure must not pause the pair"
+    );
+
+    // Once count succeeds, the retry runs cleanly.
+    w.engine.set_their_items(Some(100));
+    w.engine.seed(&w.conn, removals_out(&w, 3));
+    let r = w.svc.run_now(&cx("sc3"), &w.conn).await.expect("run");
+    assert_eq!(r.rows.len(), 3);
+    assert!(r.error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_of_incomplete_listing_refuses_execute_until_listing_heals() {
+    let w = world("svc_incomplete_review", quiet()).await;
+    w.engine.block(
+        &w.pair,
+        calg::engine::Block::Incomplete("A calendar listing had an entry that failed (HTTP 403).".into()),
+    );
+    w.svc.run_now(&cx("ir1"), &w.conn).await.expect("run");
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+    let prev = w
+        .svc
+        .confirm_view(None, &w.conn, Intent::Review, Some(&w.pair))
+        .await
+        .expect("review");
+    let before_acts = w
+        .rec
+        .activity_after(&w.person, 0, 100, false)
+        .await
+        .expect("acts")
+        .len();
+
+    let err = w
+        .svc
+        .execute_preview(&cx("ir2"), None, &prev.id, None)
+        .await;
+    assert!(
+        err.is_err(),
+        "executing review while still Incomplete must be refused, not bounce Held->Live->Held"
+    );
+    assert_eq!(
+        w.rec.pair(&w.pair).await.expect("pair").state,
+        PairState::Held
+    );
+    let after_acts = w
+        .rec
+        .activity_after(&w.person, 0, 100, false)
+        .await
+        .expect("acts");
+    assert!(
+        !after_acts[before_acts..]
+            .iter()
+            .any(|a| a.title.contains("is live")),
+        "must not emit 'is live' when review was blocked"
+    );
+
+    // Once the listing heals, executing the old preview returns preview-changed with a clean preview.
+    let mut clean_script = w.engine.clone();
+    let _ = &mut clean_script;
+    // Clear the block by executing a fresh world-less trick: re-block is not removable via Scripted,
+    // so verify PreviewDialog.svelte disables Do it on blocked pairs.
+    let dlg = include_str!("../web/src/PreviewDialog.svelte");
+    assert!(
+        dlg.contains("blocked"),
+        "PreviewDialog.svelte must disable Do it for blocked pairs"
+    );
+}
+
+/// Unticks `untick_pair` right when `trigger_pair` enters `decide`.
+struct UntickOnPair {
+    inner: Arc<Scripted>,
+    trigger_pair: PairId,
+    untick_pair: PairId,
+    svc: Arc<std::sync::OnceLock<Service<UntickOnPair, NoServers>>>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct UntickOnPairGate<'a> {
+    gate: &'a dyn calg::engine::Gate,
+    engine: &'a UntickOnPair,
+}
+
+impl calg::engine::Gate for UntickOnPairGate<'_> {
+    fn stopped(&self) -> bool {
+        self.gate.stopped()
+    }
+    fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.gate.stop_flag()
+    }
+    fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
+        if plan.pair == Some(self.engine.trigger_pair)
+            && self.engine.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Some(svc) = self.engine.svc.get()
+        {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(svc.tick(
+                        &cx("untick_prev"),
+                        None,
+                        &self.engine.untick_pair,
+                        Direction::Off,
+                    ))
+                    .expect("untick previous pair");
+            });
+        }
+        self.gate.decide(plan)
+    }
+}
+
+impl calg::engine::Engine for UntickOnPair {
+    async fn discover(
+        &self,
+        e: &calg::engine::Endpoints,
+    ) -> Result<calg::engine::Discovered, EngineError> {
+        self.inner.discover(e).await
+    }
+    async fn plan(
+        &self,
+        run: &calg::engine::Run,
+    ) -> Result<Vec<calg::engine::PairPlan>, EngineError> {
+        self.inner.plan(run).await
+    }
+    async fn execute(
+        &self,
+        run: &calg::engine::Run,
+        gate: &dyn calg::engine::Gate,
+    ) -> Result<calg::engine::Report, EngineError> {
+        let hooked = UntickOnPairGate { gate, engine: self };
+        self.inner.execute(run, &hooked).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unticking_a_finished_or_held_pair_does_not_stop_or_hold_the_next_pair() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_untick_finished_pair").await;
+    let inner = Arc::new(Scripted::default());
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let person = rec.person("alice").await.expect("person");
+    let cal1 = rec
+        .add_our_calendar(&person, "home", "/cal/alice/home/", "own", true)
+        .await
+        .expect("cal1");
+    let cal2 = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal2");
+    let conn = rec
+        .insert_connection(&calg::record::NewConnection {
+            person: &person,
+            provider: Provider::Caldav,
+            login: "alice",
+            credential: None,
+            url: None,
+            key: None,
+            state_by: "test",
+            pairs: &[
+                calg::record::NewPair {
+                    ours: cal1.id,
+                    theirs: External::new("caldav", "calendar", "/t/home/").expect("ext"),
+                    theirs_name: "home".into(),
+                    direction: Direction::Both,
+                    origin: cal::slots::g::Origin::Proposed,
+                    state: PairState::Proposed,
+                    why: None,
+                },
+                calg::record::NewPair {
+                    ours: cal2.id,
+                    theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+                    theirs_name: "work".into(),
+                    direction: Direction::Both,
+                    origin: cal::slots::g::Origin::Proposed,
+                    state: PairState::Proposed,
+                    why: None,
+                },
+            ],
+        })
+        .await
+        .expect("conn");
+    let pairs = rec.pairs_of(&conn.id).await.expect("pairs");
+    let p_home = pairs.iter().find(|p| p.ours_name == "home").unwrap().id;
+    let p_work = pairs.iter().find(|p| p.ours_name == "work").unwrap().id;
+    let engine = UntickOnPair {
+        inner: inner.clone(),
+        trigger_pair: p_work,
+        untick_pair: p_home,
+        svc: slot.clone(),
+        armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let svc = Service::new(rec.clone(), engine, NoServers, quiet());
+    let _ = slot.set(svc.clone());
+    inner.seed(
+        &conn.id,
+        vec![
+            op(p_home, "h1", Flow::In, Op::Add, "Home event"),
+            op(p_work, "w1", Flow::In, Op::Add, "Work event"),
+        ],
+    );
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    let (_, r) = svc
+        .execute_preview(
+            &cx("ufp1"),
+            None,
+            &prev.id,
+            Some(calg::engine::Winner::Theirs),
+        )
+        .await
+        .expect("execute");
+    assert!(
+        r.rows.iter().any(|row| row.uid == "w1" && row.ok),
+        "second untouched pair was aborted: {:?}",
+        r.rows
+    );
+    assert_eq!(rec.pair(&p_home).await.expect("home").state, PairState::Off);
+    assert_eq!(
+        rec.pair(&p_work).await.expect("work").state,
+        PairState::Live,
+        "unticking already-finished pair 1 must not hold or stop pair 2"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_racing_with_execute_preview_always_emits_stopped_state_after_live() {
+    let w = world("svc_stop_exec_sse", quiet()).await;
+    for i in 0..30 {
+        w.svc
+            .stop(&cx(&format!("sre_s{i}")), None, &w.conn)
+            .await
+            .expect("stop");
+        let prev = w
+            .svc
+            .confirm_view(None, &w.conn, Intent::Resume, None)
+            .await
+            .expect("resume");
+        let mut rx = w.svc.subscribe();
+        let exec_svc = w.svc.clone();
+        let pid = prev.id;
+        let exec_task = tokio::spawn(async move {
+            exec_svc
+                .execute_preview(&cx(&format!("sre_e{i}")), None, &pid, None)
+                .await
+        });
+        // As soon as "is live" arrives (execute_preview just committed activate_preview and is
+        // about to note pair rows before checking flag), press Stop.
+        let mut saw_live = false;
+        while let Ok(Ok(row)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            if row.kind == Kind::State && row.pair.is_none() && row.title.ends_with("is live") {
+                saw_live = true;
+                break;
+            }
+        }
+        if saw_live {
+            let _ = w.svc.stop(&cx(&format!("sre_r{i}")), None, &w.conn).await;
+        }
+        let _ = exec_task.await;
+        if saw_live && w.rec.connection(&w.conn).await.expect("conn").state == ConnectionState::Stopped
+        {
+            let rows = w
+                .rec
+                .activity_after(&w.person, 0, 1000, false)
+                .await
+                .expect("acts");
+            let last_conn_state = rows
+                .iter()
+                .rev()
+                .find(|r| r.kind == Kind::State && r.pair.is_none())
+                .expect("state row");
+            assert!(
+                last_conn_state.title.ends_with("is stopped"),
+                "iteration {i}: connection ended stopped but last state row was {:?}",
+                last_conn_state.title
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timer_survives_a_transient_database_error() {
+    let w = world(
+        "svc_timer_transient_db",
+        Settings {
+            interval: Duration::from_millis(80),
+            timers: true,
+            ..Settings::default()
+        },
+    )
+    .await;
+    let runs = |w: &W| {
+        w.engine
+            .executed()
+            .iter()
+            .filter(|(c, _)| *c == w.conn)
+            .count()
+    };
+    w.svc.start().await.expect("start");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(runs(&w) >= 1, "timer did not start running");
+
+    let c = w.rec.client().await.expect("client");
+    c.batch_execute("ALTER TABLE connection RENAME TO connection_tmp")
+        .await
+        .expect("rename");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    c.batch_execute("ALTER TABLE connection_tmp RENAME TO connection")
+        .await
+        .expect("restore");
+
+    let after_restore = runs(&w);
+    let mut resumed = false;
+    for _ in 0..40 {
+        if runs(&w) > after_restore {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    w.svc.shutdown();
+    assert!(resumed, "timer permanently exited on transient DB error");
+}

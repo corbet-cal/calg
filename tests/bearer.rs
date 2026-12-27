@@ -288,3 +288,47 @@ async fn a_write_stopped_during_bearer_renewal_never_leaves() {
         "DELETE left after stop completed"
     );
 }
+
+#[tokio::test]
+async fn after_stop_no_read_request_or_bearer_renewal_leaves() {
+    let (base, seen) = server(200).await;
+    let b = counting();
+    let stop = Arc::new(AtomicBool::new(true));
+    let mut g = dav::guarded(&access(&base, &b), stop, Arc::new(Tap::default()));
+    let url = format!("{base}/event.ics");
+    for method in ["GET", "PROPFIND", "REPORT"] {
+        let e = send(&mut g, method, &url).await.expect_err("stopped");
+        assert!(
+            matches!(e, GuardError::Stopped),
+            "{method} was not stopped: {e:?}"
+        );
+    }
+    assert!(seen.lock().expect("lock").is_empty(), "read reached server");
+    assert_eq!(b.n.load(Ordering::SeqCst), 0, "bearer token requested");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let pausing = Arc::new(Pausing {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let access2 = Access {
+        url: base.clone(),
+        start: Default::default(),
+        user: "ignored".into(),
+        secret: Secret::new("ignored"),
+        bearer: Some(pausing),
+    };
+    let mut g2 = dav::guarded(&access2, stop2.clone(), Arc::new(Tap::default()));
+    let task = tokio::spawn(async move { send(&mut g2, "GET", &url).await });
+    entered.notified().await;
+    stop2.store(true, Ordering::SeqCst);
+    release.notify_one();
+    let e = task.await.expect("join").expect_err("stopped");
+    assert!(matches!(e, GuardError::Stopped), "{e:?}");
+    assert!(
+        seen.lock().expect("lock").is_empty(),
+        "GET left after stop completed during renewal"
+    );
+}

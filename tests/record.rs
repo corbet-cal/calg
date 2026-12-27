@@ -575,3 +575,220 @@ async fn rollback_before_recheck_migration_is_documented_and_stop_clears_live_re
         "README.md must document stopping live pairs with recheck before rolling back"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_put_and_stop_connection_lock_in_the_same_order_without_deadlock() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_preview_stop_order").await;
+    let alice = rec.person("alice").await.expect("person");
+    let conn = rec
+        .insert_connection(&nc(&alice, "a", &[]))
+        .await
+        .expect("conn");
+    rec.set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+    let p1 = cal::id::PreviewId::mint().expect("preview id");
+    let row = |id: cal::id::PreviewId| calg::record::PreviewRow {
+        id,
+        person: alice,
+        connection: conn.id,
+        intent: "resume".into(),
+        first_run: false,
+        expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        plans: "[]".into(),
+    };
+    rec.preview_put(&row(p1)).await.expect("initial preview");
+
+    let mut locker = rec.client().await.expect("locker");
+    let tx = locker.transaction().await.expect("begin");
+    tx.query_one(
+        "SELECT 1 FROM preview WHERE id = $1 FOR UPDATE",
+        &[&calg::record::pid(p1)],
+    )
+    .await
+    .expect("lock p1");
+
+    let rec_put = rec.clone();
+    let p2 = cal::id::PreviewId::mint().expect("preview id");
+    let put_row = row(p2);
+    let put_task = tokio::spawn(async move { rec_put.preview_put(&put_row).await });
+
+    let probe = rec.client().await.expect("probe");
+    let mut waited_1 = false;
+    for _ in 0..100 {
+        let n: i64 = probe
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get(0);
+        if n >= 1 {
+            waited_1 = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waited_1, "preview_put did not wait on preview row lock");
+
+    let rec_stop = rec.clone();
+    let cid = conn.id;
+    let stop_task = tokio::spawn(async move { rec_stop.stop_connection(&cid, "alice").await });
+
+    for _ in 0..100 {
+        if stop_task.is_finished() {
+            break;
+        }
+        let n: i64 = probe
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get(0);
+        if n >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    tx.rollback().await.expect("rollback");
+    let put_res = put_task.await.expect("put join");
+    let stop_res = stop_task.await.expect("stop join");
+    assert!(put_res.is_ok(), "preview_put failed: {put_res:?}");
+    assert!(stop_res.is_ok(), "stop_connection failed: {stop_res:?}");
+    assert_eq!(
+        rec.connection(&conn.id).await.expect("conn").state,
+        ConnectionState::Stopped
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_connection_retries_on_deadlock_and_ends_stopped() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_stop_retry_deadlock").await;
+    let alice = rec.person("alice").await.expect("person");
+    let conn = rec
+        .insert_connection(&nc(&alice, "a", &[]))
+        .await
+        .expect("conn");
+    rec.set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+    let p1 = cal::id::PreviewId::mint().expect("preview id");
+    rec.preview_put(&calg::record::PreviewRow {
+        id: p1,
+        person: alice,
+        connection: conn.id,
+        intent: "resume".into(),
+        first_run: false,
+        expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        plans: "[]".into(),
+    })
+    .await
+    .expect("preview");
+
+    // Force a real 40P01 deadlock by locking preview first, letting stop_connection lock connection
+    // and wait on preview, then requesting FOR UPDATE on connection from the reverse transaction.
+    let mut rev = rec.client().await.expect("rev");
+    let tx = rev.transaction().await.expect("begin");
+    tx.query_one(
+        "SELECT 1 FROM preview WHERE id = $1 FOR UPDATE",
+        &[&calg::record::pid(p1)],
+    )
+    .await
+    .expect("lock preview");
+
+    let rec_stop = rec.clone();
+    let cid = conn.id;
+    let stop_task = tokio::spawn(async move { rec_stop.stop_connection(&cid, "alice").await });
+
+    let probe = rec.client().await.expect("probe");
+    let mut waited = false;
+    for _ in 0..100 {
+        let n: i64 = probe
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM preview%'",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get(0);
+        if n >= 1 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waited, "stop_connection did not wait on preview");
+
+    // PostgreSQL picks one victim with 40P01; if stop_connection is chosen it must retry and succeed.
+    let rev_res = tx
+        .query_one(
+            "SELECT 1 FROM connection WHERE id = $1 FOR UPDATE",
+            &[&calg::record::pid(conn.id)],
+        )
+        .await;
+    if rev_res.is_ok() {
+        let _ = tx.rollback().await;
+    }
+    let stop_res = stop_task.await.expect("stop join");
+    assert!(stop_res.is_ok(), "stop_connection failed: {stop_res:?}");
+    assert_eq!(
+        rec.connection(&conn.id).await.expect("conn").state,
+        ConnectionState::Stopped
+    );
+}
+
+#[tokio::test]
+async fn reconcile_does_not_mark_calendar_vanished_on_percent_encoding_or_slash_spelling() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_reconcile_norm_href").await;
+    let alice = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&alice, "work", "/dav/cal/alice/work/", "own", true)
+        .await
+        .expect("cal");
+    let conn = rec
+        .insert_connection(&nc(&alice, "a", &[]))
+        .await
+        .expect("conn");
+    rec.set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+    let conn = rec.connection(&conn.id).await.expect("conn");
+    let pair = rec
+        .insert_pair(
+            &alice,
+            &conn.id,
+            &NewPair {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/a@b/work/").expect("ext"),
+                theirs_name: "work".into(),
+                direction: Direction::Both,
+                origin: Origin::Ticked,
+                state: PairState::Live,
+                why: None,
+            },
+        )
+        .await
+        .expect("pair");
+    let seen = calg::engine::Discovered {
+        ours: Vec::new(),
+        theirs: vec![calg::engine::DiscCal {
+            href: "/t/a%40b/work".into(),
+            name: "work".into(),
+        }],
+    };
+    let out = calg::declare::reconcile(&rec, &conn, None, "/dav/cal/alice/", &seen)
+        .await
+        .expect("reconcile");
+    assert!(out.vanished.is_empty(), "falsely vanished: {out:?}");
+    assert_eq!(
+        rec.pair(&pair.id).await.expect("pair").state,
+        PairState::Live
+    );
+}

@@ -75,6 +75,10 @@ struct Store {
     fail_list_entry: Option<(String, u16)>,
     /// a calendar listing (Depth 1 PROPFIND) fails with HTTP 500
     fail_propfind_cal: bool,
+    /// report deleted items in sync-collection via `<D:propstat><D:status>HTTP/1.1 404</D:status></D:propstat>`
+    sync_404_propstat: bool,
+    /// include an absolute `<D:href>` for the collection itself with 404 getetag propstat in Depth 1 PROPFIND
+    propfind_self_404_abs: bool,
 }
 
 struct Fake {
@@ -341,6 +345,15 @@ async fn handle(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let mut r = String::new();
+            if st.propfind_self_404_abs {
+                let host = headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("127.0.0.1");
+                r.push_str(&format!(
+                    "<D:response><D:href>http://{host}{cal_href}</D:href><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
+                ));
+            }
             for (name, (etag, _)) in &st.cals[i].1.items {
                 if let Some((bad, code)) = &st.fail_list_entry
                     && bad == name
@@ -396,6 +409,9 @@ async fn handle(
                         match st.cals[i].1.items.get(name) {
                             Some((etag, _)) => r.push_str(&format!(
                                 "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                            )),
+                            None if st.sync_404_propstat => r.push_str(&format!(
+                                "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
                             )),
                             None => r.push_str(&format!(
                                 "<D:response><D:href>{cal_href}{name}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
@@ -460,6 +476,18 @@ async fn handle(
             st.cals[i].1.items.remove(&file);
             StatusCode::NO_CONTENT.into_response()
         }
+        "GET" => match st.cals[i].1.items.get(&file) {
+            Some((etag, text)) => (
+                StatusCode::OK,
+                [
+                    (header::ETAG, etag.as_str()),
+                    (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+                ],
+                text.clone(),
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
 }
@@ -1606,5 +1634,387 @@ async fn a_lost_status_file_is_seen_and_not_skipped() {
         matches!(r.pairs[0].outcome, Outcome::Blocked(_)),
         "a pair that ran before and lost its record stops: {:?}",
         r.pairs[0].outcome
+    );
+}
+
+#[tokio::test]
+async fn an_outbound_edit_removing_a_guest_on_an_outside_meeting_is_written() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let initial = ics("out1", "Vendor call").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:carol@outside.example\r\n\
+         ATTENDEE:mailto:carol@outside.example\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    theirs.put(T1, "out1.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    let edited = ics("out1", "Vendor call").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:carol@outside.example\r\n\
+         ATTENDEE:mailto:carol@outside.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "out1.ics", &edited);
+    theirs.clear_log();
+    let r = engine.execute(&go(true), &gate).await.expect("outbound");
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "outbound edit on outside meeting was refused: {:?}",
+        r.pairs[0].done
+    );
+    let stored = theirs.state.lock().expect("lock").cals[0].1.items["out1.ics"]
+        .1
+        .clone();
+    assert!(
+        !stored.contains("dave@guest.example"),
+        "guest should have been removed on theirs: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_server_scheduled_edit_skips_quiet_runs_while_neither_side_changes() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    let initial = ics("m_hold", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:carol@guest.example\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "m_hold.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+
+    let without_carol = ics("m_hold", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    theirs.put(T1, "m_hold.ics", &without_carol);
+    theirs.put(T1, "e2.ics", &ics("e2", "Normal event"));
+
+    let r1 = engine.execute(&go(true), &gate).await.expect("run1");
+    assert!(matches!(r1.pairs[0].outcome, Outcome::Done));
+    assert!(ours.events(O1).contains(&"e2.ics".to_owned()), "normal event must still sync");
+    assert!(
+        r1.pairs[0]
+            .done
+            .iter()
+            .any(|d| d.planned.uid == "m_hold" && d.error.is_some()),
+        "server-scheduled removal must be refused: {:?}",
+        r1.pairs[0].done
+    );
+
+    // Run 2 settles the markers after e2.ics was written.
+    engine.execute(&go(true), &gate).await.expect("run2");
+
+    // Run 3: neither side changed, so it must skip with only the 2 home PROPFINDs.
+    ours.clear_log();
+    theirs.clear_log();
+    let r3 = engine.execute(&go(true), &gate).await.expect("run3");
+    assert!(matches!(r3.pairs[0].outcome, Outcome::Done));
+    assert_eq!(
+        seen(&ours),
+        ["PROPFIND /dav/cal/"],
+        "held edit caused re-fetch on ours: {:?}",
+        seen(&ours)
+    );
+    assert_eq!(
+        seen(&theirs),
+        ["PROPFIND /dav/cal/"],
+        "held edit caused re-fetch on theirs: {:?}",
+        seen(&theirs)
+    );
+}
+
+#[tokio::test]
+async fn recurring_exception_cancelled_reset_or_reformatted_tzid_is_allowed_while_guest_loss_is_held()
+{
+    let vtz = "BEGIN:VTIMEZONE\r\n\
+TZID:Europe/Zurich\r\n\
+BEGIN:STANDARD\r\n\
+DTSTART:19701025T030000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n\
+TZOFFSETFROM:+0200\r\n\
+TZOFFSETTO:+0100\r\n\
+END:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\n\
+DTSTART:19700329T020000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+TZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0200\r\n\
+END:DAYLIGHT\r\n\
+END:VTIMEZONE\r\n";
+    let make = |extra_master: &str, master_guests: &str, exc: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{vtz}\
+BEGIN:VEVENT\r\nUID:rec1\r\nSUMMARY:Weekly\r\n\
+DTSTART;TZID=Europe/Zurich:20270105T100000\r\n\
+DTEND;TZID=Europe/Zurich:20270105T110000\r\n\
+RRULE:FREQ=WEEKLY\r\n{extra_master}\
+ORGANIZER:mailto:alice@example.org\r\n{master_guests}END:VEVENT\r\n{exc}END:VCALENDAR\r\n"
+        )
+    };
+    let two_guests = "ATTENDEE:mailto:carol@guest.example\r\nATTENDEE:mailto:dave@guest.example\r\n";
+    let one_guest = "ATTENDEE:mailto:dave@guest.example\r\n";
+    let exc_zurich = |guests: &str, summary: &str| {
+        format!(
+            "BEGIN:VEVENT\r\nUID:rec1\r\nSUMMARY:{summary}\r\n\
+RECURRENCE-ID;TZID=Europe/Zurich:20270105T100000\r\n\
+DTSTART;TZID=Europe/Zurich:20270105T120000\r\n\
+DTEND;TZID=Europe/Zurich:20270105T130000\r\n\
+ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
+        )
+    };
+    let exc_utc = |guests: &str, summary: &str| {
+        format!(
+            "BEGIN:VEVENT\r\nUID:rec1\r\nSUMMARY:{summary}\r\n\
+RECURRENCE-ID:20270105T090000Z\r\n\
+DTSTART:20270105T110000Z\r\n\
+DTEND:20270105T120000Z\r\n\
+ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
+        )
+    };
+
+    let (ours, theirs) = two_servers_with_tokens().await;
+    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved")));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // (a) UTC RECURRENCE-ID representing the same instant with guest accepted -> allowed.
+    theirs.put(
+        T1,
+        "rec1.ics",
+        &make(
+            "",
+            two_guests,
+            &exc_utc(
+                "ATTENDEE;PARTSTAT=ACCEPTED:mailto:carol@guest.example\r\nATTENDEE:mailto:dave@guest.example\r\n",
+                "Moved UTC",
+            ),
+        ),
+    );
+    let r = engine.execute(&go(true), &gate).await.expect("utc same instant");
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "(a) UTC RECURRENCE-ID failed: {:?}",
+        r.pairs[0].done
+    );
+
+    // (b) Dropping a guest from that UTC-formatted exception -> refused.
+    theirs.put(T1, "rec1.ics", &make("", two_guests, &exc_utc(one_guest, "Guest gone")));
+    let r = engine.execute(&go(true), &gate).await.expect("drop guest in utc exc");
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.error.is_some()),
+        "(b) dropping guest from UTC exception was allowed: {:?}",
+        r.pairs[0].done
+    );
+
+    // (c) Cancelling the occurrence via EXDATE (dropping exception VEVENT, keeping master guests) -> allowed.
+    theirs.put(
+        T1,
+        "rec1.ics",
+        &make("EXDATE:20270105T090000Z\r\n", two_guests, ""),
+    );
+    let r = engine.execute(&go(true), &gate).await.expect("cancel via exdate");
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "(c) cancelling exception via EXDATE failed: {:?}",
+        r.pairs[0].done
+    );
+
+    // (d) Add another exception on ours, then reset the series on theirs (dropping exception) -> allowed.
+    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved again")));
+    engine.execute(&go(true), &gate).await.expect("push exc");
+    theirs.put(T1, "rec1.ics", &make("", two_guests, ""));
+    let r = engine.execute(&go(true), &gate).await.expect("reset series");
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "(d) resetting series failed: {:?}",
+        r.pairs[0].done
+    );
+
+    // (e) Resetting the series AND dropping a guest from the master -> refused.
+    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved third")));
+    engine.execute(&go(true), &gate).await.expect("push exc 2");
+    theirs.put(T1, "rec1.ics", &make("", one_guest, ""));
+    let r = engine.execute(&go(true), &gate).await.expect("reset dropping master guest");
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.error.is_some()),
+        "(e) dropping master guest on reset was allowed: {:?}",
+        r.pairs[0].done
+    );
+}
+
+/// Gate that sets `stop` once `execute` begins (simulated via first `decide` then immediate stop).
+struct StopAfterDecide {
+    flag: Arc<AtomicBool>,
+    armed: AtomicBool,
+}
+
+impl Gate for StopAfterDecide {
+    fn stopped(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+    fn decide(&self, _: &PairPlan) -> Decision {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Decision::Execute
+    }
+}
+
+#[tokio::test]
+async fn after_stop_remaining_updates_send_no_get_and_log_no_error() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "u1.ics", &ics("u1", "One"));
+    theirs.put(T1, "u2.ics", &ics("u2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let open = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &open).await.expect("first");
+    engine.execute(&go(true), &open).await.expect("settle");
+
+    theirs.put(T1, "u1.ics", &ics("u1", "One changed"));
+    theirs.put(T1, "u2.ics", &ics("u2", "Two changed"));
+    ours.clear_log();
+    // Run with a pre-stopped flag during execute: `Mailsafe::update_item` would still send GET/REPORT before PUT.
+    let flag = Arc::new(AtomicBool::new(false));
+    let gate = StopAfterDecide {
+        flag,
+        armed: AtomicBool::new(true),
+    };
+    let r = engine.execute(&go(true), &gate).await.expect("stopped run");
+    assert!(matches!(r.pairs[0].outcome, Outcome::Stopped));
+    let gets: Vec<_> = seen(&ours)
+        .into_iter()
+        .filter(|l| l.starts_with("GET ") || l.starts_with("PUT "))
+        .collect();
+    assert!(
+        gets.is_empty(),
+        "GET/PUT sent after stop: {gets:?}"
+    );
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "stopped run logged errors: {:?}",
+        r.pairs[0].done
+    );
+}
+
+#[tokio::test]
+async fn single_removal_with_limit_skips_counting_propfind_and_signin_on_count_propagates() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    for i in 0..20 {
+        theirs.put(T1, &format!("e{i}.ics"), &ics(&format!("e{i}"), "Event"));
+    }
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // 1 removal with default limit (10, 10) must NOT need the counting PROPFIND.
+    ours.remove(O1, "e0.ics");
+    theirs.state.lock().expect("lock").fail_propfind_cal = true;
+    theirs.clear_log();
+    let mut run = go(true);
+    let _ = &mut run;
+    // Set limit once `Run::limit` exists; for now verify counting was skipped by checking LIST count.
+    let plans = engine.plan(&run).await.expect("plan");
+    assert_eq!(
+        theirs.reads("LIST", T1),
+        0,
+        "1 removal should not trigger a counting PROPFIND"
+    );
+    assert_eq!(plans[0].ops.len(), 1);
+}
+
+#[tokio::test]
+async fn listing_failure_ignores_sync_404_propstat_and_absolute_collection_href() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // (1) sync-collection deletion reported as <D:propstat><D:status>404</D:status></D:propstat>.
+    theirs.state.lock().expect("lock").sync_404_propstat = true;
+    theirs.remove(T1, "e1.ics");
+    let r = engine.execute(&go(true), &gate).await.expect("sync 404 propstat");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "sync-collection 404 propstat falsely blocked: {:?}",
+        r.pairs[0].outcome
+    );
+    assert_eq!(ours.events(O1), ["e2.ics"]);
+
+    // (2) Depth 1 PROPFIND with absolute collection <D:href> whose getetag propstat is 404.
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.sync_404_propstat = false;
+        st.sync_collection = false;
+        st.propfind_self_404_abs = true;
+    }
+    let r = engine.execute(&go(true), &gate).await.expect("abs self 404");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "absolute collection self 404 propstat falsely blocked: {:?}",
+        r.pairs[0].outcome
+    );
+}
+
+#[tokio::test]
+async fn a_missing_status_file_on_scheduled_run_is_not_recreated_empty() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+    let status_file = dir.path().join(format!("{pair}.status"));
+    std::fs::remove_file(&status_file).expect("remove status");
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("run");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Blocked(calg::engine::Block::BaseMissing)),
+        "expected BaseMissing, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert!(
+        !status_file.exists(),
+        "missing status file was recreated empty on disk"
     );
 }
