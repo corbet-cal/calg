@@ -618,9 +618,11 @@ struct EventPeople {
     attendees: BTreeSet<String>,
 }
 
-/// Parses every `VEVENT` in `ics` (keyed by [`RecurrenceKey`]), ignoring `VALARM` blocks.
-fn event_people(ics: &str) -> BTreeMap<RecurrenceKey, EventPeople> {
-    let tzs = parse_vtimezones(ics);
+/// Parses every `VEVENT` in `ics` (keyed by [`RecurrenceKey`]), ignoring `VALARM` blocks. A zone that `ics` does
+/// not define is looked up in `other`, the same event on the other side.
+fn event_people(ics: &str, other: &str) -> BTreeMap<RecurrenceKey, EventPeople> {
+    let mut tzs = parse_vtimezones(other);
+    tzs.extend(parse_vtimezones(ics));
     let eol = if ics.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = ics.split(eol).collect();
     let mut events: BTreeMap<RecurrenceKey, EventPeople> = BTreeMap::new();
@@ -683,9 +685,8 @@ fn check_server_scheduled_edit(
     stored: &str,
     incoming: &str,
 ) -> std::result::Result<(), &'static str> {
-    let before = event_people(stored);
-    let after = event_people(incoming);
-    let had_master = before.contains_key(&RecurrenceKey::Master);
+    let before = event_people(stored, incoming);
+    let after = event_people(incoming, stored);
     for (rec_id, old) in &before {
         if old.server_organizers.is_empty() {
             continue;
@@ -724,12 +725,19 @@ fn check_server_scheduled_edit(
                     "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
                 );
             }
-            if !had_master
-                && !old
-                    .attendees
+            // The occurrence falls back to the series, so a guest of this occurrence only would be uninvited.
+            // It may also still be there under a time that cannot be compared (a zone neither side defines):
+            // then its guests must be in every occurrence that could be it.
+            let unclear = |key: &RecurrenceKey| matches!(key, RecurrenceKey::Raw(_));
+            let kept_by = |new: &EventPeople| old.attendees.is_subset(&new.attendees);
+            let kept = kept_by(after_master)
+                && after
                     .iter()
-                    .all(|a| after_master.attendees.contains(a))
-            {
+                    .filter(|(key, _)| {
+                        !before.contains_key(key) && (unclear(rec_id) || unclear(key))
+                    })
+                    .all(|(_, new)| kept_by(new));
+            if !kept {
                 return Err(
                     "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
                 );
@@ -1098,5 +1106,61 @@ END:VTIMEZONE\r\n";
             recurrence_key("RECURRENCE-ID;TZID=Europe/Zurich:20270705T100000", &tzs),
             recurrence_key("RECURRENCE-ID:20270705T090000Z", &tzs),
         );
+    }
+
+    /// A weekly meeting of our server with `master` as guests and one occurrence of its own.
+    fn series(zone: &str, master: &[&str], occurrence: Option<(&str, &[&str])>) -> String {
+        let guests = |all: &[&str]| -> String {
+            all.iter()
+                .map(|g| format!("ATTENDEE:mailto:{g}@guest.example\r\n"))
+                .collect()
+        };
+        let one = occurrence.map_or(String::new(), |(id, all)| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:s1\r\n{id}\r\nORGANIZER:mailto:alice@example.org\r\n{}END:VEVENT\r\n",
+                guests(all)
+            )
+        });
+        format!(
+            "BEGIN:VCALENDAR\r\n{zone}BEGIN:VEVENT\r\nUID:s1\r\nRRULE:FREQ=WEEKLY\r\nORGANIZER:mailto:alice@example.org\r\n{}END:VEVENT\r\n{one}END:VCALENDAR\r\n",
+            guests(master)
+        )
+    }
+
+    const ZURICH: &str = "BEGIN:VTIMEZONE\r\nTZID:Europe/Zurich\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
+    const LOCAL: &str = "RECURRENCE-ID;TZID=Europe/Zurich:20270105T100000";
+    const UTC: &str = "RECURRENCE-ID:20270105T090000Z";
+
+    #[test]
+    fn a_guest_of_one_occurrence_only_is_not_uninvited_when_the_occurrence_is_taken_back() {
+        let stored = series("", &["bob"], Some((UTC, &["bob", "carol"])));
+        assert!(check_server_scheduled_edit(&stored, &series("", &["bob"], None)).is_err());
+        // without a guest of its own the occurrence may go back to the series
+        let stored = series("", &["bob"], Some((UTC, &["bob"])));
+        assert!(check_server_scheduled_edit(&stored, &series("", &["bob"], None)).is_ok());
+    }
+
+    #[test]
+    fn a_guest_lost_in_an_occurrence_is_seen_however_its_time_is_written() {
+        let both: &[&str] = &["bob", "carol"];
+        for (zone_a, id_a, zone_b, id_b) in [
+            (ZURICH, LOCAL, "", LOCAL),
+            ("", LOCAL, ZURICH, LOCAL),
+            ("", LOCAL, "", UTC),
+            ("", UTC, "", LOCAL),
+            (ZURICH, LOCAL, "", UTC),
+        ] {
+            let stored = series(zone_a, both, Some((id_a, both)));
+            let lost = series(zone_b, both, Some((id_b, &["bob"])));
+            assert!(
+                check_server_scheduled_edit(&stored, &lost).is_err(),
+                "{id_a} -> {id_b}"
+            );
+            let same = series(zone_b, both, Some((id_b, both)));
+            assert!(
+                check_server_scheduled_edit(&stored, &same).is_ok(),
+                "{id_a} -> {id_b}"
+            );
+        }
     }
 }

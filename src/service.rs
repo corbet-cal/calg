@@ -351,6 +351,14 @@ struct RunGate {
     approved: Option<HashMap<PairId, PairPlan>>,
 }
 
+/// Why a calendar cannot run even when the person says yes; the other blocks are lifted by that yes.
+fn cannot_run(block: &Block) -> Option<&str> {
+    match block {
+        Block::Incomplete(why) | Block::Gone(why) | Block::Failed(why) => Some(why),
+        Block::Emptied(_) | Block::BaseMissing => None,
+    }
+}
+
 fn shape(p: &PairPlan) -> Vec<(String, Flow, Op)> {
     // a conflict is the same conflict whichever side is to win it
     let mut v: Vec<_> = p
@@ -899,10 +907,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             let plan = prev.plans.iter().find(|x| x.pair == Some(p.id));
             let ops = plan.map(|x| x.ops.as_slice()).unwrap_or(&[]);
             let blocked_kind = plan.and_then(|x| x.blocked.as_ref());
-            let blocked = matches!(
-                blocked_kind,
-                Some(Block::Incomplete(_) | Block::Gone(_) | Block::Failed(_))
-            );
+            let blocked = blocked_kind.and_then(cannot_run).is_some();
             let stopped = p.state == PairState::Stopped
                 || matches!(blocked_kind, Some(Block::Gone(_) | Block::BaseMissing));
             let held = p
@@ -1073,10 +1078,20 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             e.preview = Some(Box::new(Self::view(&np, &np_pairs)));
             return Err(e);
         }
-        for plan in &fresh {
-            if let Some(Block::Incomplete(m) | Block::Gone(m) | Block::Failed(m)) = &plan.blocked {
-                return Err(Refusal::conflict(m.clone()).into());
-            }
+        // A calendar that cannot be read now is left out and stays off, with its reason: it must not keep the
+        // healthy ones of the same account from being switched on. Only when nothing is left is it refused.
+        let left_out: Vec<(PairId, String)> = fresh
+            .iter()
+            .filter_map(|plan| Some((plan.pair?, cannot_run(plan.blocked.as_ref()?)?.to_owned())))
+            .collect();
+        let ids: Vec<PairId> = ids
+            .into_iter()
+            .filter(|id| !left_out.iter().any(|(out, _)| out == id))
+            .collect();
+        if ids.is_empty()
+            && let Some((_, why)) = left_out.first()
+        {
+            return Err(Refusal::conflict(why.clone()).into());
         }
 
         // the person said yes: the states follow, then the run. Planning took a while, so a Stop may have
@@ -1117,6 +1132,25 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 self.note(
                     &conn.person,
                     NewAct::state(conn.id, Some(p.id), format!("{} is live", p.ours_name)),
+                )
+                .await?;
+            }
+        }
+        for (id, why) in &left_out {
+            if let Some(p) = pairs.iter().find(|p| p.id == *id)
+                && self
+                    .inner
+                    .rec
+                    .set_pair_state_if_on(id, p.state, PairState::Stopped, Some(why))
+                    .await?
+            {
+                self.note(
+                    &conn.person,
+                    NewAct::state(
+                        conn.id,
+                        Some(p.id),
+                        format!("{} stays off: {why}", p.ours_name),
+                    ),
                 )
                 .await?;
             }

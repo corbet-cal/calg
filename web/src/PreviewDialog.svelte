@@ -10,7 +10,8 @@
   const p = $derived(app.preview);
   const conn = $derived(app.me?.connections.find((c) => c.id === p?.connection));
   const isFirst = $derived(!!p?.first_run && (p.intent === "confirm" || !conn?.last_run_at));
-  const hasBlocked = $derived(p?.pairs.some((x) => x.blocked) ?? false);
+  // a calendar that cannot run is left out; only when none is left is there nothing to do
+  const allBlocked = $derived(!!p?.pairs.length && p.pairs.every((x) => x.blocked));
   const total = (f: (x: PairPreview) => number) => p?.pairs.reduce((n, x) => n + f(x), 0) ?? 0;
   const provider = $derived(nameOfProvider(conn?.provider));
   const heading = $derived(
@@ -54,6 +55,7 @@
             <td>
               {x.ours_name} &harr; {x.theirs_name}
               {#if x.held}<div class="warn">{x.stopped ? "stopped:" : "paused:"} {x.held_reason}</div>{/if}
+              {#if x.blocked && !allBlocked}<div class="warn small">This calendar is left out and stays off. The others are switched on.</div>{/if}
               {#if x.items?.length}
                 <details>
                   <summary>show the events</summary>
@@ -105,7 +107,7 @@
       <button onclick={() => dlg.close()}>Cancel</button>
       <button
         class="primary"
-        disabled={busy || hasBlocked || (p.first_run && !winner)}
+        disabled={busy || allBlocked || (p.first_run && !winner)}
         onclick={run}
       >
         Do it
