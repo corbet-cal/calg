@@ -2467,3 +2467,111 @@ async fn refused_edit_does_not_save_markers_until_activity_is_recorded() {
     );
     assert_eq!(rec.open_held_events(&person).await.expect("held").len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_fits_when_blocked_calendar_keeps_same_block_kind_with_different_words() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_same_block_kind").await;
+    let inner = Arc::new(Scripted::default());
+    let person = rec.person("alice").await.expect("person");
+    let cal1 = rec
+        .add_our_calendar(&person, "home", "/cal/alice/home/", "own", true)
+        .await
+        .expect("cal1");
+    let cal2 = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal2");
+    let conn = rec
+        .insert_connection(&calg::record::NewConnection {
+            person: &person,
+            provider: Provider::Caldav,
+            login: "alice",
+            credential: None,
+            url: None,
+            key: None,
+            state_by: "test",
+            pairs: &[
+                calg::record::NewPair {
+                    ours: cal1.id,
+                    theirs: External::new("caldav", "calendar", "/t/home/").expect("ext"),
+                    theirs_name: "home".into(),
+                    direction: Direction::Both,
+                    origin: cal::slots::g::Origin::Proposed,
+                    state: PairState::Proposed,
+                    why: None,
+                },
+                calg::record::NewPair {
+                    ours: cal2.id,
+                    theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+                    theirs_name: "work".into(),
+                    direction: Direction::Both,
+                    origin: cal::slots::g::Origin::Proposed,
+                    state: PairState::Proposed,
+                    why: None,
+                },
+            ],
+        })
+        .await
+        .expect("conn");
+    let pairs = rec.pairs_of(&conn.id).await.expect("pairs");
+    let p_home = pairs.iter().find(|p| p.ours_name == "home").unwrap().id;
+    let p_work = pairs.iter().find(|p| p.ours_name == "work").unwrap().id;
+    let svc = Service::new(rec.clone(), inner.clone(), NoServers, quiet());
+
+    inner.seed(
+        &conn.id,
+        vec![op(p_home, "h1", Flow::In, Op::Add, "Home event")],
+    );
+    inner.block(
+        &p_work,
+        calg::engine::Block::Failed("reading the calendar of theirs: BadStatusCode(500)".into()),
+    );
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+
+    // Same block kind (Failed), different wording (503 instead of 500): preview still fits.
+    inner.block(
+        &p_work,
+        calg::engine::Block::Failed("reading the calendar of theirs: BadStatusCode(503)".into()),
+    );
+    let (_, r) = svc
+        .execute_preview(&cx("bk1"), None, &prev.id, Some(calg::engine::Winner::Ours))
+        .await
+        .expect("same block kind with different wording should still execute preview");
+    assert!(r.rows.iter().any(|row| row.uid == "h1" && row.ok));
+    assert_eq!(
+        rec.pair(&p_home).await.expect("home").state,
+        PairState::Live
+    );
+    let work = rec.pair(&p_work).await.expect("work");
+    assert_eq!(work.state, PairState::Stopped);
+    assert_eq!(
+        work.reason.as_deref(),
+        Some("reading the calendar of theirs: BadStatusCode(503)")
+    );
+
+    // Different block kind (Failed -> Gone): preview must be rejected as changed.
+    svc.stop(&cx("bk2"), None, &conn.id).await.expect("stop");
+    inner.block(&p_work, calg::engine::Block::Failed("HTTP 500".into()));
+    let prev2 = svc
+        .confirm_view(None, &conn.id, Intent::Resume, None)
+        .await
+        .expect("resume");
+    inner.block(
+        &p_work,
+        calg::engine::Block::Gone("The calendar is not there any more.".into()),
+    );
+    let err = svc
+        .execute_preview(
+            &cx("bk3"),
+            None,
+            &prev2.id,
+            Some(calg::engine::Winner::Ours),
+        )
+        .await
+        .expect_err("different block kind must invalidate preview");
+    assert_eq!(err.kind, "preview-changed");
+}

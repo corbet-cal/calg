@@ -364,6 +364,15 @@ fn cannot_run(block: &Block) -> Option<&str> {
     }
 }
 
+/// Whether two optional blocks have the same kind, ignoring wording differences such as 500 vs 503.
+fn same_block(a: Option<&Block>, b: Option<&Block>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        _ => false,
+    }
+}
+
 fn shape(p: &PairPlan) -> Vec<(String, Flow, Op)> {
     // a conflict is the same conflict whichever side is to win it
     let mut v: Vec<_> = p
@@ -1064,10 +1073,9 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         };
         let same = prev.plans.len() == fresh.len()
             && prev.plans.iter().all(|a| {
-                fresh
-                    .iter()
-                    .find(|b| b.pair == a.pair)
-                    .is_some_and(|b| shape(a) == shape(b) && a.blocked == b.blocked)
+                fresh.iter().find(|b| b.pair == a.pair).is_some_and(|b| {
+                    shape(a) == shape(b) && same_block(a.blocked.as_ref(), b.blocked.as_ref())
+                })
             });
         if !same {
             self.inner.rec.preview_delete(preview).await?;

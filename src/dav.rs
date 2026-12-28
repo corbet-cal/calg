@@ -475,3 +475,24 @@ pub fn guarded(
         tap,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_with_invalid_multibyte_percent_href_does_not_panic() {
+        let xml = r#"<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/cal/%€/</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"e1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let (err, _) = inspect_and_normalise_listing(xml, "/dav/cal/work/", false);
+        assert_eq!(err, None);
+    }
+}

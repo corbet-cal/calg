@@ -21,8 +21,8 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 use async_trait::async_trait;
@@ -30,7 +30,7 @@ use vstorage::{
     CollectionId, ErrorKind, Etag, Href, ItemKind, Result,
     base::{
         Collection, CollectionChanges, CreateItemOptions, FetchedItem, FetchedProperty, Item,
-        ItemVersion, Storage,
+        ItemHash, ItemVersion, Storage,
     },
     disco::{DiscoveredCollection, Discovery},
     property::Property,
@@ -857,12 +857,17 @@ fn safe(item: &Item) -> Item {
 /// `/dav/cal/b/default/`). A pinned wrapper answers that question with the pair's calendar alone, which is all
 /// the pair ever reads (its mapping names that calendar by its address), so the other calendars of the home
 /// cannot get in the way and are never touched.
+/// Hashes of item text as read from storage before `schedule_agent_client` rewrites it.
+pub type RawHashes = Arc<Mutex<HashMap<String, ItemHash>>>;
+
 pub struct Mailsafe {
     inner: Arc<dyn Storage>,
     pin: Option<String>,
     tap: Arc<Tap>,
     /// True when wrapping our server (where server-scheduled cancellation protection applies).
     ours: bool,
+    /// Optional per-plan map recording raw item hashes before rewriting `SCHEDULE-AGENT=CLIENT`.
+    raw_hashes: Option<RawHashes>,
 }
 
 impl Mailsafe {
@@ -872,6 +877,7 @@ impl Mailsafe {
             pin: None,
             tap,
             ours,
+            raw_hashes: None,
         })
     }
 
@@ -887,7 +893,33 @@ impl Mailsafe {
             inner,
             pin: Some(href.to_owned()),
             ours,
+            raw_hashes: None,
         })
+    }
+
+    /// Like [`pinned`](Self::pinned), also recording each fetched item's pre-rewrite hash by href.
+    pub fn pinned_tracked(
+        inner: Arc<dyn Storage>,
+        href: &str,
+        tap: Arc<Tap>,
+        ours: bool,
+        raw_hashes: RawHashes,
+    ) -> Arc<dyn Storage> {
+        Arc::new(Mailsafe {
+            tap,
+            inner,
+            pin: Some(href.to_owned()),
+            ours,
+            raw_hashes: Some(raw_hashes),
+        })
+    }
+
+    fn note_raw(&self, href: &str, item: &Item) {
+        if let Some(map) = &self.raw_hashes {
+            map.lock()
+                .expect("lock")
+                .insert(href.to_owned(), item.hash());
+        }
     }
 }
 
@@ -951,11 +983,13 @@ impl Storage for Mailsafe {
     }
     async fn get_item(&self, href: &str) -> Result<(Item, Etag)> {
         let (item, etag) = self.inner.get_item(href).await?;
+        self.note_raw(href, &item);
         Ok((safe(&item), etag))
     }
     async fn get_many_items(&self, hrefs: Vec<Href>) -> Result<Vec<FetchedItem>> {
         let mut items = self.inner.get_many_items(hrefs).await?;
         for f in &mut items {
+            self.note_raw(&f.href, &f.item);
             f.item = safe(&f.item);
         }
         Ok(items)
@@ -963,6 +997,7 @@ impl Storage for Mailsafe {
     async fn get_all_items(&self, collection: &str) -> Result<Vec<FetchedItem>> {
         let mut items = self.inner.get_all_items(collection).await?;
         for f in &mut items {
+            self.note_raw(&f.href, &f.item);
             f.item = safe(&f.item);
         }
         Ok(items)

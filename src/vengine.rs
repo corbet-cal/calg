@@ -166,8 +166,25 @@ impl ConflictResolver for KeepSide {
 
 /// Two-way sync mode that compares content hashes against the status record even after a full listing
 /// (for example after an expired sync token), matching token sync's behaviour.
+///
+/// Also signals completion on drop so a panic inside vstorage's spawned planner task is never mistaken
+/// for an empty, clean plan.
 struct HashCheckedTwoWay {
     recorded: HashMap<String, ItemHash>,
+    raw_a: crate::mailsafe::RawHashes,
+    raw_b: crate::mailsafe::RawHashes,
+    decided: Arc<AtomicBool>,
+    done: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl Drop for HashCheckedTwoWay {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.done.lock()
+            && let Some(tx) = slot.take()
+        {
+            let _ = tx.send(std::thread::panicking());
+        }
+    }
 }
 
 impl Mode for HashCheckedTwoWay {
@@ -177,6 +194,7 @@ impl Mode for HashCheckedTwoWay {
         b_exists: bool,
         in_status: bool,
     ) -> CollectionDecision {
+        self.decided.store(true, Ordering::SeqCst);
         TwoWaySync.decide_collection_action(a_exists, b_exists, in_status)
     }
 
@@ -190,17 +208,32 @@ impl Mode for HashCheckedTwoWay {
         let live_a = side_a.as_ref().map(|s| s.state().version.clone());
         let live_b = side_b.as_ref().map(|s| s.state().version.clone());
         let has_prev = previous.is_some();
-        let demote = |s: SideState| match s {
+        let demote = |side: Side, s: SideState| match s {
             SideState::Changed { state, .. }
-                if has_prev && self.recorded.get(&state.uid) == Some(&state.hash) =>
+                if has_prev
+                    && self.recorded.get(&state.uid).is_some_and(|rec| {
+                        // Match either the rewritten text we hand on now or the raw text as read
+                        // (legacy status files written before CLIENT was inserted into folded lines).
+                        rec == &state.hash
+                            || match side {
+                                Side::A => {
+                                    self.raw_a.lock().expect("lock").get(&state.version.href)
+                                        == Some(rec)
+                                }
+                                Side::B => {
+                                    self.raw_b.lock().expect("lock").get(&state.version.href)
+                                        == Some(rec)
+                                }
+                            }
+                    }) =>
             {
                 SideState::Unchanged { state }
             }
             other => other,
         };
         let mut op = TwoWaySync.decide_item_action(
-            side_a.map(demote),
-            side_b.map(demote),
+            side_a.map(|s| demote(Side::A, s)),
+            side_b.map(|s| demote(Side::B, s)),
             previous,
             mapping,
         )?;
@@ -229,6 +262,22 @@ impl Mode for HashCheckedTwoWay {
     ) -> Option<PropertyOp> {
         TwoWaySync.decide_property_action(property, value_a, value_b, previous)
     }
+}
+
+fn copy_status_with_sidecars(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut src_side = src.as_os_str().to_os_string();
+        src_side.push(suffix);
+        let mut dst_side = dst.as_os_str().to_os_string();
+        dst_side.push(suffix);
+        match std::fs::copy(src_side, dst_side) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Removes a temporary status copy created during read-only preview migrations.
@@ -355,7 +404,23 @@ pub fn marker_of(ctag: Option<&str>, sync_token: Option<&str>) -> Option<String>
     }
 }
 
-/// A collection address compared without the spelling of its percent escapes or its trailing slash.
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether a path segment may hold this byte as it is (`pchar` of RFC 3986, 3.3). Servers write `@` and the
+/// other marks either way for the same calendar; `/`, `?`, `#` and `%` change the address and stay escaped.
+fn stands_in_a_segment(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b)
+}
+
+/// A collection address in one spelling: an escaped byte that a path segment may hold as it is gets
+/// decoded, every other valid escape stays with uppercase hex digits, and a trailing slash is ignored. Operates on bytes so invalid escapes like `%€` never panic.
 pub fn norm_href(h: &str) -> String {
     let b = h.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -363,20 +428,27 @@ pub fn norm_href(h: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&h[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
         {
-            out.push(v);
+            let v = (hi << 4) | lo;
+            if stands_in_a_segment(v) {
+                out.push(v);
+            } else {
+                out.push(b'%');
+                out.push(b[i + 1].to_ascii_uppercase());
+                out.push(b[i + 2].to_ascii_uppercase());
+            }
             i += 3;
         } else {
             out.push(b[i]);
             i += 1;
         }
     }
-    let mut s = String::from_utf8_lossy(&out).into_owned();
-    while s.ends_with('/') {
-        s.pop();
+    if out.last() == Some(&b'/') {
+        out.pop();
     }
-    s
+    // Only ASCII bytes are rewritten or stripped; all other bytes come verbatim from valid UTF-8 `h`.
+    String::from_utf8(out).expect("valid utf-8")
 }
 
 fn fault_of(text: &str) -> Fault {
@@ -513,6 +585,8 @@ struct Planned1 {
     lost: HashMap<String, String>,
     /// The status file this plan read (or created, when executing).
     status: Option<Arc<StatusDatabase>>,
+    /// Dropped after `status` so SQLite closes before any preview temp copy and sidecars are deleted.
+    _temp: Option<TempStatus>,
 }
 
 impl VEngine {
@@ -579,9 +653,23 @@ impl VEngine {
                 recorded: HashMap::new(),
             });
         }
-        let ro = Connection::open_thread_safe_with_flags(
-            &path,
-            OpenFlags::new().with_read_only().with_full_mutex(),
+        // Open read-write so SQLite can recover any hot journal or WAL left by a crash.
+        // Previews inspect a temporary copy together with its sidecars so the real file is untouched.
+        let (work_path, temp) = if write {
+            (path, TempStatus(None))
+        } else {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let copy = self.status_dir.join(format!("{pair}.preview-{n}.status"));
+            let temp = TempStatus(Some(copy.clone()));
+            copy_status_with_sidecars(&path, &copy).map_err(|e| {
+                format!("The saved sync record could not be copied to inspect it safely: {e}.")
+            })?;
+            (copy, temp)
+        };
+        let conn = Connection::open_thread_safe_with_flags(
+            &work_path,
+            OpenFlags::new().with_read_write().with_full_mutex(),
         )
         .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
         let has_table = |conn: &ConnectionThreadSafe, name: &str| -> Result<bool, String> {
@@ -595,16 +683,17 @@ impl VEngine {
                 .map_err(|e| format!("The saved sync record could not be checked: {e}."))?
                 == State::Row)
         };
-        if !has_table(&ro, "collections")? {
+        if !has_table(&conn, "collections")? {
+            drop(conn);
             return Ok(PreparedStatus {
-                path,
-                _temp: TempStatus(None),
+                path: work_path,
+                _temp: temp,
                 recorded: HashMap::new(),
             });
         }
         let mut rows: Vec<(i64, String, String)> = Vec::new();
         {
-            let mut st = ro
+            let mut st = conn
                 .prepare("SELECT uid, href_a, href_b FROM collections")
                 .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
             while st
@@ -625,9 +714,10 @@ impl VEngine {
             }
         }
         if rows.is_empty() {
+            drop(conn);
             return Ok(PreparedStatus {
-                path,
-                _temp: TempStatus(None),
+                path: work_path,
+                _temp: temp,
                 recorded: HashMap::new(),
             });
         }
@@ -646,9 +736,9 @@ impl VEngine {
         }
 
         let mut recorded = HashMap::new();
-        let has_items = has_table(&ro, "items")?;
+        let has_items = has_table(&conn, "items")?;
         if has_items {
-            let mut st = ro
+            let mut st = conn
                 .prepare("SELECT ident, hash FROM items WHERE mapping_uid = ?")
                 .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
             st.bind((1, mapping_uid))
@@ -669,43 +759,24 @@ impl VEngine {
                 }
             }
         }
-        drop(ro);
 
         if old_a == ours_href && old_b == theirs_href {
+            drop(conn);
             return Ok(PreparedStatus {
-                path,
-                _temp: TempStatus(None),
+                path: work_path,
+                _temp: temp,
                 recorded,
             });
         }
 
-        // Same normalized calendars, different spelling: carry over in place (execute) or on a temp copy (plan).
-        let (target_path, temp) = if write {
-            (path, TempStatus(None))
-        } else {
-            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let copy = self.status_dir.join(format!("{pair}.preview-{n}.status"));
-            std::fs::copy(&path, &copy).map_err(|e| {
-                format!("The saved sync record could not be copied to check the new address: {e}.")
-            })?;
-            (copy.clone(), TempStatus(Some(copy)))
-        };
-
-        let rw = Connection::open_thread_safe_with_flags(
-            &target_path,
-            OpenFlags::new().with_read_write().with_full_mutex(),
-        )
-        .map_err(|e| {
-            format!("The saved sync record could not be updated for the new address spelling: {e}.")
-        })?;
-        rw.execute("BEGIN IMMEDIATE").map_err(|e| {
+        // Same normalized calendars, different spelling: carry over directly on the already-open writable connection.
+        conn.execute("BEGIN IMMEDIATE").map_err(|e| {
             format!("The saved sync record could not be updated for the new address spelling: {e}.")
         })?;
         let migrate = (|| -> Result<(), sqlite::Error> {
             {
                 let mut st =
-                    rw.prepare("UPDATE collections SET href_a = ?, href_b = ? WHERE uid = ?")?;
+                    conn.prepare("UPDATE collections SET href_a = ?, href_b = ? WHERE uid = ?")?;
                 st.bind((1, ours_href))?;
                 st.bind((2, theirs_href))?;
                 st.bind((3, mapping_uid))?;
@@ -714,7 +785,7 @@ impl VEngine {
             if has_items {
                 let mut updates: Vec<(String, String, String)> = Vec::new();
                 {
-                    let mut st = rw
+                    let mut st = conn
                         .prepare("SELECT ident, href_a, href_b FROM items WHERE mapping_uid = ?")?;
                     st.bind((1, mapping_uid))?;
                     while st.next()? == State::Row {
@@ -729,7 +800,7 @@ impl VEngine {
                     }
                 }
                 for (ident, ha, hb) in updates {
-                    let mut st = rw.prepare(
+                    let mut st = conn.prepare(
                         "UPDATE items SET href_a = ?, href_b = ? WHERE ident = ? AND mapping_uid = ?",
                     )?;
                     st.bind((1, ha.as_str()))?;
@@ -743,23 +814,23 @@ impl VEngine {
         })();
         match migrate {
             Ok(()) => {
-                rw.execute("COMMIT").map_err(|e| {
-                    let _ = rw.execute("ROLLBACK");
+                conn.execute("COMMIT").map_err(|e| {
+                    let _ = conn.execute("ROLLBACK");
                     format!(
                         "The saved sync record could not be updated for the new address spelling: {e}."
                     )
                 })?;
             }
             Err(e) => {
-                let _ = rw.execute("ROLLBACK");
+                let _ = conn.execute("ROLLBACK");
                 return Err(format!(
                     "The saved sync record could not be updated for the new address spelling: {e}."
                 ));
             }
         }
-        drop(rw);
+        drop(conn);
         Ok(PreparedStatus {
-            path: target_path,
+            path: work_path,
             _temp: temp,
             recorded,
         })
@@ -1070,6 +1141,7 @@ impl VEngine {
     }
 
     /// The pair's StoragePair: one mapping, explicit hrefs, the fixed settings (S5).
+    #[allow(clippy::too_many_arguments)]
     fn storage_pair(
         a: Arc<dyn Storage>,
         b: Arc<dyn Storage>,
@@ -1078,7 +1150,13 @@ impl VEngine {
         theirs_href: &str,
         allow_empty: bool,
         recorded: HashMap<String, ItemHash>,
-    ) -> StoragePair {
+        raw_a: crate::mailsafe::RawHashes,
+        raw_b: crate::mailsafe::RawHashes,
+    ) -> (
+        StoragePair,
+        tokio::sync::oneshot::Receiver<bool>,
+        Arc<AtomicBool>,
+    ) {
         let on_empty = if allow_empty {
             OnEmpty::Sync
         } else {
@@ -1096,12 +1174,21 @@ impl VEngine {
         )
         .on_empty(on_empty)
         .on_delete(OnDelete::Skip);
-        StoragePair::new(a, b)
-            .with_mode(Arc::new(HashCheckedTwoWay { recorded }))
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let decided = Arc::new(AtomicBool::new(false));
+        let sp = StoragePair::new(a, b)
+            .with_mode(Arc::new(HashCheckedTwoWay {
+                recorded,
+                raw_a,
+                raw_b,
+                decided: decided.clone(),
+                done: Mutex::new(Some(done_tx)),
+            }))
             .on_empty(on_empty)
             .on_delete(OnDelete::Skip)
             .sync_properties(false)
-            .with_mapping(mapping)
+            .with_mapping(mapping);
+        (sp, done_rx, decided)
     }
 
     /// Plans one pair. `create`: the status file is made when missing (executing); else it is only read.
@@ -1134,6 +1221,7 @@ impl VEngine {
                 batch: None,
                 lost: HashMap::new(),
                 status: None,
+                _temp: None,
             });
         }
         let prepared = match self.prepare_status(&pr.pair, ours_href, theirs_href, create) {
@@ -1153,6 +1241,7 @@ impl VEngine {
                     batch: None,
                     lost: HashMap::new(),
                     status: None,
+                    _temp: None,
                 });
             }
         };
@@ -1170,9 +1259,23 @@ impl VEngine {
                 .map(Arc::new)
         };
         // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
-        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone(), true);
-        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone(), false);
-        let pair = Self::storage_pair(
+        let raw_a = crate::mailsafe::RawHashes::default();
+        let raw_b = crate::mailsafe::RawHashes::default();
+        let a = Mailsafe::pinned_tracked(
+            sides.raw_a.clone(),
+            ours_href,
+            sides.tap.clone(),
+            true,
+            raw_a.clone(),
+        );
+        let b = Mailsafe::pinned_tracked(
+            sides.raw_b.clone(),
+            theirs_href,
+            sides.tap.clone(),
+            false,
+            raw_b.clone(),
+        );
+        let (pair, plan_done, plan_decided) = Self::storage_pair(
             a.clone(),
             b.clone(),
             pr,
@@ -1180,14 +1283,25 @@ impl VEngine {
             theirs_href,
             allow_empty,
             prepared.recorded,
+            raw_a,
+            raw_b,
         );
         let errors_before = sides.tap.listing_errors_len();
-        let mut stream = Plan::new(pair.clone(), status.clone())
+        // Move `pair` by value so `HashCheckedTwoWay` drops as soon as vstorage's spawned task exits.
+        let mut stream = Plan::new(pair, status.clone())
             .await
             .map_err(|e| err("planning", &e, &sides.tap))?;
         let mut batches = Vec::new();
         while let Some(next) = stream.next().await {
             batches.push(next.map_err(|e| err("planning", &e, &sides.tap))?);
+        }
+        // `Plan::new` spawns a background task on an mpsc channel; a panic there drops the sender
+        // and closes the stream without an error. Wait for `HashCheckedTwoWay::drop` to confirm
+        // the task finished cleanly and evaluated the collection before treating the plan as done.
+        if plan_done.await.unwrap_or(true) || !plan_decided.load(Ordering::SeqCst) {
+            return Err(EngineError::other(
+                "planning: internal error (planner task ended unexpectedly)",
+            ));
         }
         let incomplete = sides.tap.listing_error_since(errors_before);
         let alias = pr.pair.to_string();
@@ -1280,6 +1394,7 @@ impl VEngine {
             batch: kept,
             lost,
             status,
+            _temp: Some(prepared._temp),
         })
     }
 
@@ -1494,6 +1609,36 @@ impl Engine for VEngine {
             Ok(s) => s,
             Err(_) if stop.load(Ordering::SeqCst) => return Ok(stopped_report()),
             Err(e) => return Err(e),
+        };
+        self.execute_with_sides(run, gate, sides).await
+    }
+}
+
+impl VEngine {
+    async fn execute_with_sides(
+        &self,
+        run: &Run,
+        gate: &dyn Gate,
+        sides: Sides,
+    ) -> Result<Report, EngineError> {
+        let stop = sides.stop.clone();
+        let stopped_report = || Report {
+            pairs: run
+                .pairs
+                .iter()
+                .map(|pr| PairReport {
+                    plan: PairPlan {
+                        pair: Some(pr.pair),
+                        ..PairPlan::default()
+                    },
+                    outcome: Outcome::Stopped,
+                    done: Vec::new(),
+                    skipped: false,
+                    marks: None,
+                })
+                .collect(),
+            backoff: None,
+            requests: 0,
         };
         let (ours, theirs) = Self::listings_marked(&sides).await;
         let (mut ours, theirs) = match (ours, theirs) {
@@ -1804,5 +1949,207 @@ mod tests {
             Outcome::Stopped
         );
         assert_eq!(batch_outcome(false, None), Outcome::Done);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_vstorage_plan_task_is_reported_as_failed_and_saves_no_markers() {
+        use async_trait::async_trait;
+        use axum::{Router, http::StatusCode, routing::any};
+        use vstorage::{
+            CollectionId, ErrorKind, Etag, Href, ItemKind,
+            base::{
+                Collection, CollectionChanges, CreateItemOptions, FetchedItem, FetchedProperty,
+                ItemVersion,
+            },
+            disco::{DiscoveredCollection, Discovery},
+            watch::StorageMonitor,
+        };
+
+        struct PanickingStorage;
+
+        #[async_trait]
+        impl Storage for PanickingStorage {
+            fn item_kind(&self) -> ItemKind {
+                ItemKind::Calendar
+            }
+            async fn check(&self) -> vstorage::Result<()> {
+                Ok(())
+            }
+            async fn discover_collections(&self) -> vstorage::Result<Discovery> {
+                let id: CollectionId = "pair".parse().expect("id");
+                Discovery::try_from(vec![DiscoveredCollection::new(
+                    "/dav/cal/o1/".to_owned(),
+                    id,
+                    Vec::new(),
+                )])
+                .map_err(|e| ErrorKind::InvalidData.error(e))
+            }
+            async fn create_collection(&self, _href: &str) -> vstorage::Result<Collection> {
+                panic!("unexpected create_collection");
+            }
+            async fn delete_collection(&self, _: &str) -> vstorage::Result<()> {
+                Ok(())
+            }
+            async fn list_properties(&self, _: &str) -> vstorage::Result<Vec<FetchedProperty>> {
+                Ok(Vec::new())
+            }
+            async fn get_property(&self, _: &str, _: Property) -> vstorage::Result<Option<String>> {
+                Ok(None)
+            }
+            async fn set_property(&self, _: &str, _: Property, _: &str) -> vstorage::Result<()> {
+                Ok(())
+            }
+            async fn unset_property(&self, _: &str, _: Property) -> vstorage::Result<()> {
+                Ok(())
+            }
+            async fn list_items(&self, _: &str) -> vstorage::Result<Vec<ItemVersion>> {
+                panic!("boom inside vstorage planner task");
+            }
+            async fn changed_since(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> vstorage::Result<CollectionChanges> {
+                Err(ErrorKind::Unsupported.into())
+            }
+            async fn get_item(&self, _: &str) -> vstorage::Result<(Item, Etag)> {
+                panic!("boom inside vstorage planner task");
+            }
+            async fn get_many_items(&self, _: Vec<Href>) -> vstorage::Result<Vec<FetchedItem>> {
+                panic!("boom inside vstorage planner task");
+            }
+            async fn get_all_items(&self, _: &str) -> vstorage::Result<Vec<FetchedItem>> {
+                panic!("boom inside vstorage planner task");
+            }
+            async fn create_item(
+                &self,
+                _: &str,
+                _: &Item,
+                _: CreateItemOptions,
+            ) -> vstorage::Result<ItemVersion> {
+                panic!("unexpected create_item");
+            }
+            async fn update_item(&self, _: &str, _: &Etag, _: &Item) -> vstorage::Result<Etag> {
+                panic!("unexpected update_item");
+            }
+            async fn delete_item(&self, _: &str, _: &Etag) -> vstorage::Result<()> {
+                panic!("unexpected delete_item");
+            }
+            fn href_for_collection_id(&self, id: &CollectionId) -> vstorage::Result<Href> {
+                Ok(format!("/dav/cal/{id}/"))
+            }
+            async fn monitor(&self) -> vstorage::Result<Box<dyn StorageMonitor>> {
+                Err(ErrorKind::Unsupported.into())
+            }
+        }
+
+        struct OpenGate(Arc<AtomicBool>);
+        impl Gate for OpenGate {
+            fn stopped(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn stop_flag(&self) -> Arc<AtomicBool> {
+                self.0.clone()
+            }
+            fn decide(&self, _: &PairPlan) -> Decision {
+                Decision::Execute
+            }
+        }
+
+        async fn serve_listing(cal_href: &'static str) -> String {
+            let app = Router::new().route(
+                "/dav/cal/",
+                any(move || async move {
+                    let body = format!(
+                        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:CS=\"http://calendarserver.org/ns/\">\
+                         <D:response><D:href>{cal_href}</D:href><D:propstat><D:prop>\
+                         <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>\
+                         <D:displayname>Cal</D:displayname><CS:getctag>ctag-1</CS:getctag>\
+                         </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+                         </D:multistatus>"
+                    );
+                    (
+                        StatusCode::MULTI_STATUS,
+                        [(http::header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        body,
+                    )
+                }),
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = l.local_addr().expect("addr");
+            tokio::spawn(async move { axum::serve(l, app).await });
+            format!("http://{addr}/dav/cal/")
+        }
+
+        let ours_url = serve_listing("/dav/cal/o1/").await;
+        let theirs_url = serve_listing("/dav/cal/t1/").await;
+        let access = |url: String| Access {
+            url,
+            start: Start::Home,
+            user: "u".into(),
+            secret: crate::engine::Secret::new("p"),
+            bearer: None,
+        };
+        let ours_access = access(ours_url.clone());
+        let theirs_access = access(theirs_url.clone());
+        let raw_a: Arc<dyn Storage> = Arc::new(PanickingStorage);
+        let raw_b: Arc<dyn Storage> = Arc::new(PanickingStorage);
+        let tap = Arc::new(Tap::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sides = Sides {
+            a: Mailsafe::wrap(raw_a.clone(), tap.clone(), true),
+            b: Mailsafe::wrap(raw_b.clone(), tap.clone(), false),
+            raw_a,
+            raw_b,
+            whence_a: Whence {
+                access: ours_access.clone(),
+                base: ours_url.parse().expect("uri"),
+                homes: vec![ours_url.parse().expect("uri")],
+            },
+            whence_b: Whence {
+                access: theirs_access.clone(),
+                base: theirs_url.parse().expect("uri"),
+                homes: vec![theirs_url.parse().expect("uri")],
+            },
+            stop: stop.clone(),
+            tap,
+        };
+
+        let dir = tempfile::tempdir().expect("status dir");
+        let engine = VEngine::new(dir.path());
+        let pair = PairId::mint().expect("pair id");
+        let run = Run {
+            connection: cal::id::ConnectionId::mint().expect("conn id"),
+            endpoints: Endpoints {
+                ours: ours_access,
+                theirs: theirs_access,
+            },
+            pairs: vec![PairRun {
+                pair,
+                ours_href: "/dav/cal/o1/".into(),
+                ours_name: "o1".into(),
+                theirs_href: "/dav/cal/t1/".into(),
+                expect_base: false,
+            }],
+            winner: Winner::Ours,
+            allow_empty: false,
+            limit: None,
+        };
+        let gate = OpenGate(stop);
+        let r = engine
+            .execute_with_sides(&run, &gate, sides)
+            .await
+            .expect("execute returns report");
+        assert!(
+            matches!(r.pairs[0].outcome, Outcome::Blocked(Block::Failed(_))),
+            "expected Failed when vstorage planner task panics, got {:?}",
+            r.pairs[0].outcome
+        );
+        assert!(
+            !dir.path().join(format!("{pair}.marks")).exists(),
+            "markers must not be saved when vstorage planner task panics"
+        );
     }
 }

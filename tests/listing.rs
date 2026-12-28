@@ -583,9 +583,9 @@ fn ics(uid: &str, summary: &str) -> String {
 }
 
 /// Two accounts' calendars under one home, three in all, two of them named `default`.
-const A_DEFAULT: &str = "/dav/cal/alice%40x.test/default/";
-const B_DEFAULT: &str = "/dav/cal/bob%40x.test/default/";
-const A_WORK: &str = "/dav/cal/alice%40x.test/work/";
+const A_DEFAULT: &str = "/dav/cal/alice@x.test/default/";
+const B_DEFAULT: &str = "/dav/cal/bob@x.test/default/";
+const A_WORK: &str = "/dav/cal/alice@x.test/work/";
 
 async fn ours() -> Fake {
     serve(&[
@@ -2561,4 +2561,249 @@ async fn preview_leaves_out_unreadable_provider_calendar_even_when_ours_does_not
         .await
         .expect_err("401 must still fail preview");
     assert_eq!(err.fault, calg::engine::Fault::Login, "{err:?}");
+}
+
+#[tokio::test]
+async fn norm_href_keeps_reserved_escapes_distinct_and_handles_invalid_multibyte_percent() {
+    assert_ne!(norm_href("/work%2F/"), norm_href("/work/"));
+    assert_eq!(norm_href("/work%2F/"), "/work%2F");
+    assert_eq!(norm_href("/work/"), "/work");
+    assert_eq!(norm_href("/work%2f/"), "/work%2F");
+    assert_eq!(norm_href("/work%7e1/"), "/work~1");
+    assert_eq!(norm_href("/work%41%30%2d%2e%5f%7e/"), "/workA0-._~");
+    assert_eq!(norm_href("/work%20a%3a%40/"), "/work%20a:@");
+    assert_eq!(norm_href("/dav/%€/"), "/dav/%€");
+    assert_eq!(norm_href("/dav/%"), "/dav/%");
+    assert_eq!(norm_href("/dav/%2€"), "/dav/%2€");
+
+    // End-to-end: history recorded for `/dav/cal/work%2F/` must NOT apply to `/dav/cal/work/`
+    // and must NOT delete `e1.ics` from ours.
+    let work_slash = "/dav/cal/work%2F/";
+    let work_plain = "/dav/cal/work/";
+    let ours = serve(&[(O1, "O1")]).await;
+    let theirs = serve(&[(work_slash, "WorkSlash"), (work_plain, "Work")]).await;
+    ours.state.lock().expect("lock").ctag = true;
+    theirs.state.lock().expect("lock").ctag = true;
+    theirs.put(work_slash, "e1.ics", &ics("e1", "Slash event"));
+
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("pair");
+    let ep = Endpoints {
+        ours: ours.access(Start::Home, HOME),
+        theirs: theirs.access(Start::Home, HOME),
+    };
+    let run_for = |theirs_href: &str, expect_base: bool| Run {
+        connection: ConnectionId::mint().expect("conn"),
+        endpoints: ep.clone(),
+        pairs: vec![PairRun {
+            pair,
+            ours_href: O1.into(),
+            ours_name: "o1".into(),
+            theirs_href: theirs_href.into(),
+            expect_base,
+        }],
+        winner: Winner::Ours,
+        allow_empty: false,
+        limit: None,
+    };
+
+    let r1 = engine
+        .execute(&run_for(work_slash, false), &gate)
+        .await
+        .expect("first sync");
+    assert!(matches!(r1.pairs[0].outcome, Outcome::Done));
+    assert_eq!(ours.events(O1), ["e1.ics"]);
+
+    let r2 = engine
+        .execute(&run_for(work_plain, true), &gate)
+        .await
+        .expect("second sync against distinct calendar");
+    assert!(
+        matches!(
+            r2.pairs[0].outcome,
+            Outcome::Blocked(calg::engine::Block::Stopped(_))
+        ),
+        "expected Stopped for different calendar address, got {:?}",
+        r2.pairs[0].outcome
+    );
+    assert_eq!(
+        ours.events(O1),
+        ["e1.ics"],
+        "events must not be deleted by another calendar's history"
+    );
+}
+
+#[tokio::test]
+async fn legacy_status_hash_before_folded_client_counts_as_unchanged() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let folded_raw = ics("f1", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:alice@example.org\r\n\
+         ATTEN\r\n DEE:mailto:bob@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "f1.ics", &folded_raw);
+
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("pair");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // Rewrite the recorded hash to the hash of the raw text (before CLIENT was inserted into folded lines).
+    let status_path = dir.path().join(format!("{pair}.status"));
+    let legacy_hash = vstorage::base::Item::from(folded_raw.clone())
+        .hash()
+        .to_string();
+    let conn = sqlite::Connection::open(&status_path).expect("open status");
+    let mut st = conn
+        .prepare("UPDATE items SET hash = ? WHERE ident = 'f1'")
+        .expect("prepare");
+    st.bind((1, legacy_hash.as_str())).expect("bind");
+    st.next().expect("update hash");
+    drop(st);
+    drop(conn);
+
+    // Expire our sync token and bump only our ETag with identical raw ICS text.
+    {
+        let mut st = ours.state.lock().expect("lock");
+        st.expired_before = st.rev + 1;
+    }
+    ours.put(O1, "f1.ics", &folded_raw);
+
+    // (a) Plan sees no changes when recorded hash matches the raw text as read.
+    let plans = engine.plan(&go(true)).await.expect("plan");
+    assert!(
+        plans[0].ops.is_empty(),
+        "legacy raw hash caused spurious ops: {:?}",
+        plans[0].ops
+    );
+
+    // (b) An edit on theirs is an ordinary one-sided inbound change, not a conflict.
+    let updated = folded_raw.replace("SUMMARY:Board", "SUMMARY:Board updated");
+    theirs.put(T1, "f1.ics", &updated);
+    let r = engine.execute(&go(true), &gate).await.expect("execute");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.planned.uid == "f1"
+            && d.planned.flow == Flow::In
+            && d.planned.op == Op::Change),
+        "expected one-sided inbound Change, got {:?}",
+        r.pairs[0].done
+    );
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.planned.op != Op::Conflict),
+        "legacy raw hash must not trigger a conflict: {:?}",
+        r.pairs[0].done
+    );
+    let our_text = ours.state.lock().expect("lock").cals[0].1.items["f1.ics"]
+        .1
+        .clone();
+    let their_text = theirs.state.lock().expect("lock").cals[0].1.items["f1.ics"]
+        .1
+        .clone();
+    assert!(our_text.contains("Board updated"), "{our_text}");
+    assert!(their_text.contains("Board updated"), "{their_text}");
+}
+
+#[tokio::test]
+async fn status_file_with_hot_sqlite_journal_recovers_on_plan_and_execute() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("pair");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+
+    let status_path = dir.path().join(format!("{pair}.status"));
+    let journal_path = dir.path().join(format!("{pair}.status-journal"));
+
+    // Simulate a crash leaving a hot rollback journal beside the status file.
+    // Shrink the page cache and touch enough rows to force SQLite to flush dirty pages and a real
+    // rollback journal header/body to disk before committing.
+    let snap_dir = tempfile::tempdir().expect("snap dir");
+    let snap_db = snap_dir.path().join("status.db");
+    let snap_journal = snap_dir.path().join("status.db-journal");
+    {
+        let conn = sqlite::Connection::open(&status_path).expect("open status");
+        conn.execute(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA cache_size = 2;",
+        )
+        .expect("pragma");
+        conn.execute("BEGIN IMMEDIATE;").expect("begin");
+        for i in 0..40 {
+            let mut st = conn
+                .prepare("INSERT INTO items (ident, mapping_uid, hash, href_a, etag_a, href_b, etag_b) VALUES (?, 1, 'h', ?, 'e', ?, 'e')")
+                .expect("prepare");
+            let id = format!("pad-{i}-{}", "x".repeat(250));
+            let ha = format!("/dav/cal/o1/pad-{i}.ics");
+            let hb = format!("/dav/cal/t1/pad-{i}.ics");
+            st.bind((1, id.as_str())).expect("bind");
+            st.bind((2, ha.as_str())).expect("bind");
+            st.bind((3, hb.as_str())).expect("bind");
+            st.next().expect("insert");
+        }
+        conn.execute("DELETE FROM items WHERE ident = 'e1';")
+            .expect("delete e1");
+        let meta = std::fs::metadata(&journal_path).expect("hot journal exists");
+        assert!(meta.len() > 512, "hot journal must contain spilled pages");
+        std::fs::copy(&status_path, &snap_db).expect("snap db");
+        std::fs::copy(&journal_path, &snap_journal).expect("snap journal");
+        conn.execute("ROLLBACK").expect("rollback");
+    }
+    std::fs::copy(&snap_db, &status_path).expect("restore db");
+    std::fs::copy(&snap_journal, &journal_path).expect("restore hot journal");
+    assert!(journal_path.exists(), "hot journal must be in place");
+
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+
+    // Preview recovers on a copy without blocking and without touching the original hot journal.
+    let plans = engine
+        .plan(&run_of(&ours, &theirs, pair, true))
+        .await
+        .expect("plan");
+    assert!(
+        plans[0].blocked.is_none(),
+        "hot journal blocked preview: {:?}",
+        plans[0].blocked
+    );
+    assert!(
+        plans[0]
+            .ops
+            .iter()
+            .any(|o| o.uid == "e2" && o.op == Op::Add),
+        "expected Add e2, got {:?}",
+        plans[0].ops
+    );
+    assert!(
+        plans[0].ops.iter().all(|o| o.uid != "e1"),
+        "e1 should remain in recovered status, got {:?}",
+        plans[0].ops
+    );
+    assert!(
+        journal_path.exists(),
+        "preview must not modify the real status file or remove its journal"
+    );
+
+    // Execute recovers in place and completes normally.
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("execute");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done after hot journal recovery, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert_eq!(ours.events(O1), ["e1.ics", "e2.ics"]);
 }

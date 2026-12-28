@@ -794,7 +794,7 @@ async fn reconcile_does_not_mark_calendar_vanished_on_percent_encoding_or_slash_
 }
 
 #[tokio::test]
-async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
+async fn readme_rollback_sql_stops_all_live_pairs() {
     let pg = pg::Pg::start();
     let rec = pg.record("t_readme_rollback_sql").await;
     let alice = rec.person("alice").await.expect("person");
@@ -806,7 +806,7 @@ async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
         .await
         .expect("live");
 
-    let mk_pair = |name: &'static str| {
+    let mk_pair = |name: &'static str, direction: Direction, state: PairState| {
         let rec = rec.clone();
         let cid = conn.id;
         async move {
@@ -828,9 +828,9 @@ async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
                     theirs: External::new("caldav", "calendar", &format!("/t/{name}/"))
                         .expect("ext"),
                     theirs_name: name.into(),
-                    direction: Direction::Both,
+                    direction,
                     origin: Origin::Ticked,
-                    state: PairState::Live,
+                    state,
                     why: None,
                 },
             )
@@ -839,10 +839,12 @@ async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
         }
     };
 
-    let p_held = mk_pair("held").await;
-    let p_recheck = mk_pair("recheck").await;
-    let p_resolved = mk_pair("resolved").await;
-    let p_clean = mk_pair("clean").await;
+    let p_held = mk_pair("held", Direction::Both, PairState::Live).await;
+    let p_recheck = mk_pair("recheck", Direction::Both, PairState::Live).await;
+    let p_resolved = mk_pair("resolved", Direction::Both, PairState::Live).await;
+    let p_clean = mk_pair("clean", Direction::Both, PairState::Live).await;
+    let p_off = mk_pair("off", Direction::Off, PairState::Off).await;
+    let p_paused = mk_pair("paused", Direction::Both, PairState::Held).await;
 
     let c = rec.client().await.expect("client");
     c.execute(
@@ -904,24 +906,26 @@ async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
     let sql = &rest[..end];
     c.execute(sql, &[]).await.expect("execute rollback SQL");
 
+    for (name, id) in [
+        ("held", p_held.id),
+        ("recheck", p_recheck.id),
+        ("resolved", p_resolved.id),
+        ("clean", p_clean.id),
+    ] {
+        assert_eq!(
+            rec.pair(&id).await.expect(name).state,
+            PairState::Stopped,
+            "live pair {name} must be stopped by README rollback SQL"
+        );
+    }
     assert_eq!(
-        rec.pair(&p_held.id).await.expect("p_held").state,
-        PairState::Stopped,
-        "live pair with open held event must be stopped by README rollback SQL"
+        rec.pair(&p_off.id).await.expect("p_off").state,
+        PairState::Off,
+        "off pair must stay off"
     );
     assert_eq!(
-        rec.pair(&p_recheck.id).await.expect("p_recheck").state,
-        PairState::Stopped,
-        "live pair with recheck = true must be stopped by README rollback SQL"
-    );
-    assert_eq!(
-        rec.pair(&p_resolved.id).await.expect("p_resolved").state,
-        PairState::Live,
-        "live pair with only a resolved held event must stay live"
-    );
-    assert_eq!(
-        rec.pair(&p_clean.id).await.expect("p_clean").state,
-        PairState::Live,
-        "clean live pair must stay live"
+        rec.pair(&p_paused.id).await.expect("p_paused").state,
+        PairState::Held,
+        "paused pair must stay held"
     );
 }
