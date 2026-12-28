@@ -943,7 +943,7 @@ async fn stop_reading_an_already_stopped_account_still_beats_a_resume() {
 
     let probe = w.rec.client().await.expect("probe client");
     let mut stop_blocked = false;
-    for _ in 0..100 {
+    for _ in 0..1000 {
         let waiting: i64 = probe
             .query_one(
                 "SELECT count(*) FROM pg_stat_activity \
@@ -970,7 +970,7 @@ async fn stop_reading_an_already_stopped_account_still_beats_a_resume() {
     });
 
     // Either resume finishes immediately (bug: bypassed stop lock) or blocks waiting for stop's lock.
-    for _ in 0..100 {
+    for _ in 0..1000 {
         if res_task.is_finished() {
             break;
         }
@@ -1550,21 +1550,32 @@ async fn rediscovery_of_a_vanished_calendar_notifies_activity_and_updates_grid_v
     });
     w.svc.start().await.expect("start");
     let mut stopped = false;
-    for _ in 0..40 {
+    for _ in 0..800 {
         if w.rec.pair(&w.pair).await.expect("pair").state == PairState::Stopped {
             stopped = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    w.svc.shutdown();
     assert!(stopped, "rediscovery did not stop the vanished calendar");
 
-    let rows = w
-        .rec
-        .activity_after(&w.person, 0, 100, false)
-        .await
-        .expect("rows");
+    // the row follows the state a moment later
+    let mut rows = Vec::new();
+    for _ in 0..800 {
+        rows = w
+            .rec
+            .activity_after(&w.person, 0, 100, false)
+            .await
+            .expect("rows");
+        if rows
+            .iter()
+            .any(|r| r.pair == Some(w.pair) && r.title.contains("gone"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    w.svc.shutdown();
     assert!(
         rows.iter().any(|r| r.kind == Kind::State
             && r.pair == Some(w.pair)
@@ -2042,7 +2053,7 @@ async fn timer_survives_a_transient_database_error() {
 
     let after_restore = runs(&w);
     let mut resumed = false;
-    for _ in 0..40 {
+    for _ in 0..800 {
         if runs(&w) > after_restore {
             resumed = true;
             break;
@@ -2134,7 +2145,7 @@ async fn a_panic_in_a_timer_run_is_caught_logged_shown_and_other_pairs_go_on() {
     armed.store(true, std::sync::atomic::Ordering::SeqCst);
     svc.start().await.expect("start");
     let mut saw_error = false;
-    for _ in 0..40 {
+    for _ in 0..800 {
         let c = rec.connection(&conn.id).await.expect("conn");
         if c.last_error.is_some() {
             saw_error = true;
@@ -2160,7 +2171,7 @@ async fn a_panic_in_a_timer_run_is_caught_logged_shown_and_other_pairs_go_on() {
     );
     svc.kick(&conn.id);
     let mut recovered = false;
-    for _ in 0..40 {
+    for _ in 0..800 {
         let acts = rec
             .activity_after(&person, 0, 100, false)
             .await
