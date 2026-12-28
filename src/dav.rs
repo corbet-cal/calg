@@ -171,7 +171,8 @@ where
                 .headers()
                 .get("depth")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.trim() == "1");
+                .is_some_and(|v| v.trim() == "1")
+            && req.body().contains("getetag");
         let check_list = (sync || list_depth1).then(|| (req.uri().path().to_owned(), sync));
         let tap = self.tap.clone();
         match &self.auth {
@@ -222,68 +223,163 @@ fn status_code(text: &str) -> Option<u16> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Returns the first failing HTTP status code in a 207 listing response that vstorage would discard.
-fn listing_failure(xml: &str, req_path: &str, sync: bool) -> Option<u16> {
-    let doc = Document::parse(xml).ok()?;
+/// Inspects a 207 listing response so calg and libdav agree on every entry.
+///
+/// * Optional property errors on the collection itself are ignored (not failed events).
+/// * For an event with a 2xx `DAV:getetag` containing a non-empty tag, any non-2xx sibling
+///   `<D:propstat>` (e.g. a leading 404 `getcontenttype`) is stripped so libdav reads the
+///   2xx status that belongs to `getetag` instead of dropping the event.
+/// * An event listed without a usable ETag is a failed entry (except 404 deletions in
+///   `sync-collection` responses).
+///
+/// Returns `(failure_status, normalised_xml)`.
+fn inspect_and_normalise_listing(
+    xml: &str,
+    req_path: &str,
+    sync: bool,
+) -> (Option<u16>, Option<String>) {
+    let Ok(doc) = Document::parse(xml) else {
+        return (None, None);
+    };
     let req_norm = crate::vengine::norm_href(req_path);
+    let mut drop_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for resp in doc
         .descendants()
         .filter(|n| n.has_tag_name(("DAV:", "response")))
     {
-        if let Some(code) = resp
+        let href = resp
+            .children()
+            .find(|n| n.has_tag_name(("DAV:", "href")))
+            .and_then(|n| n.text())
+            .unwrap_or("");
+        let href_path = href
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+            .unwrap_or(href);
+        let is_self = crate::vengine::norm_href(href_path) == req_norm;
+
+        let resp_status = resp
             .children()
             .find(|n| n.has_tag_name(("DAV:", "status")))
             .and_then(|n| n.text())
-            .and_then(status_code)
-        {
+            .and_then(status_code);
+        if let Some(code) = resp_status {
             let bad = if sync {
                 !(200..300).contains(&code) && code != 404
             } else {
                 !(200..300).contains(&code)
             };
             if bad {
-                return Some(code);
+                return (Some(code), None);
             }
         }
-        let mut any_propstat = false;
-        let mut any_ok = false;
-        let mut first_bad: Option<u16> = None;
-        for ps in resp
+        // Optional property errors on the collection itself are never failed events.
+        if is_self {
+            continue;
+        }
+
+        let propstats: Vec<_> = resp
             .children()
             .filter(|n| n.has_tag_name(("DAV:", "propstat")))
-        {
-            any_propstat = true;
-            if let Some(code) = ps
+            .collect();
+        if propstats.is_empty() {
+            if sync && resp_status == Some(404) {
+                continue;
+            }
+            if !sync {
+                return (Some(resp_status.unwrap_or(200)), None);
+            }
+            continue;
+        }
+
+        let is_collection = propstats.iter().any(|ps| {
+            let ok = ps
                 .children()
                 .find(|n| n.has_tag_name(("DAV:", "status")))
                 .and_then(|n| n.text())
                 .and_then(status_code)
+                .is_some_and(|c| (200..300).contains(&c));
+            ok && ps
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "prop")))
+                .and_then(|p| {
+                    p.children()
+                        .find(|n| n.has_tag_name(("DAV:", "resourcetype")))
+                })
+                .is_some_and(|rt| {
+                    rt.children()
+                        .any(|n| n.has_tag_name(("DAV:", "collection")))
+                })
+        });
+        if is_collection {
+            continue;
+        }
+
+        let mut has_usable_etag = false;
+        let mut getetag_status: Option<u16> = None;
+        let mut first_bad: Option<u16> = None;
+        let mut all_404 = true;
+        let mut non_ok_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for ps in &propstats {
+            let code = ps
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "status")))
+                .and_then(|n| n.text())
+                .and_then(status_code);
+            // Match vstorage::dav::parse_list_items, which only accepts HTTP 200 OK.
+            let is_ok = code == Some(200);
+            if code != Some(404) {
+                all_404 = false;
+            }
+            if !is_ok {
+                if let Some(c) = code {
+                    first_bad.get_or_insert(c);
+                }
+                non_ok_ranges.push(ps.range());
+            }
+            if let Some(etag_node) = ps
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "prop")))
+                .and_then(|p| p.children().find(|n| n.has_tag_name(("DAV:", "getetag"))))
             {
-                if (200..300).contains(&code) {
-                    any_ok = true;
-                } else if code != 404 {
-                    return Some(code);
-                } else {
-                    first_bad.get_or_insert(code);
+                if getetag_status.is_none() {
+                    getetag_status = code;
+                }
+                if is_ok && etag_node.text().is_some_and(|t| !t.trim().is_empty()) {
+                    has_usable_etag = true;
                 }
             }
         }
-        if any_propstat && !any_ok && !sync {
-            let href = resp
-                .children()
-                .find(|n| n.has_tag_name(("DAV:", "href")))
-                .and_then(|n| n.text())
-                .unwrap_or("");
-            let href_path = href
-                .split_once("://")
-                .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
-                .unwrap_or(href);
-            if crate::vengine::norm_href(href_path) != req_norm {
-                return Some(first_bad.unwrap_or(404));
-            }
+
+        if has_usable_etag {
+            // Strip non-200 sibling propstats so libdav sees the 200 OK status of getetag.
+            drop_ranges.extend(non_ok_ranges);
+        } else if sync && all_404 {
+            continue;
+        } else {
+            let code = getetag_status
+                .filter(|c| *c != 200)
+                .or(first_bad)
+                .or(getetag_status)
+                .unwrap_or(200);
+            return (Some(code), None);
         }
     }
-    None
+
+    if drop_ranges.is_empty() {
+        return (None, None);
+    }
+    drop_ranges.sort_by_key(|r| r.start);
+    let mut out = String::with_capacity(xml.len());
+    let mut pos = 0;
+    for r in drop_ranges {
+        if r.start >= pos {
+            out.push_str(&xml[pos..r.start]);
+            pos = r.end;
+        }
+    }
+    out.push_str(&xml[pos..]);
+    (None, Some(out))
 }
 
 /// What every answer notes: a 401 to a bearer token is forgotten (the next request asks again); a 429 or a 5xx
@@ -323,7 +419,7 @@ where
             *slot = Some(slot.map_or(d, |old| old.max(d)));
         }
     }
-    let bytes = body
+    let mut bytes = body
         .collect()
         .await
         .map_err(|e| GuardError::Http(Box::new(e)))?
@@ -331,9 +427,13 @@ where
     if status == 207
         && let Some((req_path, is_sync)) = check_list
         && let Ok(xml) = std::str::from_utf8(&bytes)
-        && let Some(code) = listing_failure(xml, &req_path, is_sync)
     {
-        tap.listing_errors.lock().expect("lock").push(code);
+        let (err_code, normalised) = inspect_and_normalise_listing(xml, &req_path, is_sync);
+        if let Some(code) = err_code {
+            tap.listing_errors.lock().expect("lock").push(code);
+        } else if let Some(clean) = normalised {
+            bytes = Bytes::from(clean);
+        }
     }
     Ok(Response::from_parts(parts, Full::new(bytes)))
 }

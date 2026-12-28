@@ -167,6 +167,8 @@ pub enum Block {
     Gone(String),
     /// A listing contained an entry that failed (`held`, nothing removed).
     Incomplete(String),
+    /// The pair must stop with a reason a person can read (for example a saved sync record that cannot be carried over).
+    Stopped(String),
     /// The pair could not be planned or executed (the text goes to the activity as an error row).
     Failed(String),
 }
@@ -190,6 +192,11 @@ pub trait Gate: Send + Sync {
     fn decide(&self, plan: &PairPlan) -> Decision;
     /// Called when an approved pair finishes executing so unticking it no longer stops later pairs.
     fn finish(&self, _pair: Option<PairId>) {}
+    /// When true, `Engine::execute` returns newly observed clean markers in `PairReport::marks` instead of
+    /// persisting them immediately, so the caller writes the activity record first.
+    fn defers_marks(&self) -> bool {
+        false
+    }
 }
 
 /// What happened to one pair in a run.
@@ -210,6 +217,8 @@ pub struct Done {
     pub planned: Planned,
     /// `None`: it went through.
     pub error: Option<String>,
+    /// True when the error is a server-scheduled meeting edit held to avoid sending cancellation mail.
+    pub held: bool,
     /// For a conflict: the text of the copy that lost (never lost to the person).
     pub lost: Option<String>,
 }
@@ -221,6 +230,8 @@ pub struct PairReport {
     pub done: Vec<Done>,
     /// True when the pair was skipped because neither side's marker changed since the last clean run.
     pub skipped: bool,
+    /// Clean change markers deferred until the caller has written the pair's activity rows.
+    pub marks: Option<(String, String)>,
 }
 
 /// The server asked for less traffic (429 or 5xx): the connection's task waits before its next run (D8).
@@ -296,6 +307,8 @@ pub trait Engine: Send + Sync + 'static {
         run: &Run,
         gate: &dyn Gate,
     ) -> impl Future<Output = Result<Report, EngineError>> + Send;
+    /// Saves clean change markers returned in `PairReport::marks` after the caller has recorded the run.
+    fn save_marks(&self, _pair: &PairId, _marks: &(String, String)) {}
 }
 
 /// An engine that does what a test tells it (the stand-in for `contract::gateway` and the service tests).
@@ -435,6 +448,7 @@ impl Engine for Scripted {
                     outcome: Outcome::Stopped,
                     done: Vec::new(),
                     skipped: false,
+                    marks: None,
                 });
                 continue;
             }
@@ -450,6 +464,7 @@ impl Engine for Scripted {
                     outcome: Outcome::Blocked(b),
                     done: Vec::new(),
                     skipped: false,
+                    marks: None,
                 });
                 continue;
             }
@@ -461,6 +476,7 @@ impl Engine for Scripted {
                         outcome: Outcome::Held(why),
                         done: Vec::new(),
                         skipped: false,
+                        marks: None,
                     });
                     continue;
                 }
@@ -470,6 +486,7 @@ impl Engine for Scripted {
                         outcome: Outcome::Blocked(Block::Failed(why)),
                         done: Vec::new(),
                         skipped: false,
+                        marks: None,
                     });
                     continue;
                 }
@@ -485,6 +502,7 @@ impl Engine for Scripted {
                 done.push(Done {
                     planned: op.clone(),
                     error: failing.get(&op.uid).cloned(),
+                    held: false,
                     lost: (op.op == Op::Conflict).then(|| op.detail.clone()),
                 });
             }
@@ -497,6 +515,7 @@ impl Engine for Scripted {
                 outcome,
                 done,
                 skipped: false,
+                marks: None,
             });
         }
         let mut s = self.inner.lock().expect("lock");

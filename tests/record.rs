@@ -792,3 +792,136 @@ async fn reconcile_does_not_mark_calendar_vanished_on_percent_encoding_or_slash_
         PairState::Live
     );
 }
+
+#[tokio::test]
+async fn readme_rollback_sql_stops_live_pairs_holding_a_refused_edit() {
+    let pg = pg::Pg::start();
+    let rec = pg.record("t_readme_rollback_sql").await;
+    let alice = rec.person("alice").await.expect("person");
+    let conn = rec
+        .insert_connection(&nc(&alice, "a", &[]))
+        .await
+        .expect("conn");
+    rec.set_connection_state(&conn.id, ConnectionState::Live, "test", None)
+        .await
+        .expect("live");
+
+    let mk_pair = |name: &'static str| {
+        let rec = rec.clone();
+        let cid = conn.id;
+        async move {
+            let cal = rec
+                .add_our_calendar(
+                    &alice,
+                    name,
+                    &format!("/dav/cal/alice/{name}/"),
+                    "own",
+                    true,
+                )
+                .await
+                .expect("cal");
+            rec.insert_pair(
+                &alice,
+                &cid,
+                &NewPair {
+                    ours: cal.id,
+                    theirs: External::new("caldav", "calendar", &format!("/t/{name}/"))
+                        .expect("ext"),
+                    theirs_name: name.into(),
+                    direction: Direction::Both,
+                    origin: Origin::Ticked,
+                    state: PairState::Live,
+                    why: None,
+                },
+            )
+            .await
+            .expect("pair")
+        }
+    };
+
+    let p_held = mk_pair("held").await;
+    let p_recheck = mk_pair("recheck").await;
+    let p_resolved = mk_pair("resolved").await;
+    let p_clean = mk_pair("clean").await;
+
+    let c = rec.client().await.expect("client");
+    c.execute(
+        "UPDATE pair SET recheck = true WHERE id = $1",
+        &[&calg::record::pid(p_recheck.id)],
+    )
+    .await
+    .expect("set recheck");
+
+    let detail = format!("refused: {}", calg::mailsafe::NO_CANCEL_MAIL);
+    rec.add_activity(
+        &alice,
+        &calg::activity::NewAct {
+            connection: conn.id,
+            pair: Some(p_held.id),
+            run: None,
+            uid: "m1".into(),
+            flow: Some(cal::slots::g::Flow::In),
+            kind: calg::activity::Kind::Error,
+            title: "Meeting".into(),
+            detail: detail.clone(),
+            ok: false,
+            from: Some("held".into()),
+            to: Some("held".into()),
+            counts: None,
+            hidden: false,
+        },
+    )
+    .await
+    .expect("held act");
+    rec.add_activity(
+        &alice,
+        &calg::activity::NewAct {
+            connection: conn.id,
+            pair: Some(p_resolved.id),
+            run: None,
+            uid: "m2".into(),
+            flow: Some(cal::slots::g::Flow::In),
+            kind: calg::activity::Kind::Error,
+            title: "Old meeting".into(),
+            detail,
+            ok: true,
+            from: Some("resolved".into()),
+            to: Some("resolved".into()),
+            counts: None,
+            hidden: false,
+        },
+    )
+    .await
+    .expect("resolved act");
+
+    let readme = include_str!("../README.md");
+    let start = readme
+        .find("`UPDATE pair SET state = 'stopped'")
+        .expect("rollback SQL statement in README.md")
+        + 1;
+    let rest = &readme[start..];
+    let end = rest.find('`').expect("closing backtick on rollback SQL");
+    let sql = &rest[..end];
+    c.execute(sql, &[]).await.expect("execute rollback SQL");
+
+    assert_eq!(
+        rec.pair(&p_held.id).await.expect("p_held").state,
+        PairState::Stopped,
+        "live pair with open held event must be stopped by README rollback SQL"
+    );
+    assert_eq!(
+        rec.pair(&p_recheck.id).await.expect("p_recheck").state,
+        PairState::Stopped,
+        "live pair with recheck = true must be stopped by README rollback SQL"
+    );
+    assert_eq!(
+        rec.pair(&p_resolved.id).await.expect("p_resolved").state,
+        PairState::Live,
+        "live pair with only a resolved held event must stay live"
+    );
+    assert_eq!(
+        rec.pair(&p_clean.id).await.expect("p_clean").state,
+        PairState::Live,
+        "clean live pair must stay live"
+    );
+}

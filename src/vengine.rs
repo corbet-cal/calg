@@ -16,12 +16,14 @@ use std::{
 
 use cal::id::PairId;
 use cal::slots::g::{Flow, Op, Planned};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use http_body_util::BodyExt;
+use sqlite::{Connection, ConnectionThreadSafe, OpenFlags, State};
+use std::panic::AssertUnwindSafe;
 use tower_service::Service;
 use vstorage::{
     DiscoveryMode,
-    base::{Item, Storage},
+    base::{Item, ItemHash, Storage},
     caldav::CalDavStorage,
     libdav::{
         CalDavClient, PropertyName,
@@ -31,13 +33,18 @@ use vstorage::{
     },
     property::Property,
     sync::{
-        Side, TwoWaySync,
+        Mode, Side, TwoWaySync,
         conflict::{ConflictInfo, ConflictResolver, resolve_batch},
         declare::{CollectionDescription, OnDelete, OnEmpty, StoragePair, SyncedCollection},
         execute::Executor,
-        operation::{ItemOp, PropertyOp, PropertyOpKind, StatusWrite, StorageWrite, WriteItem},
+        items::SideState,
+        mapping::ResolvedMapping,
+        operation::{
+            CollectionDecision, ItemOp, PropertyOp, PropertyOpKind, StatusWrite, StorageWrite,
+            WriteItem,
+        },
         plan::{OperationBatch, Plan},
-        status::StatusDatabase,
+        status::{ItemPairStatus, StatusDatabase},
     },
 };
 
@@ -157,16 +164,133 @@ impl ConflictResolver for KeepSide {
     }
 }
 
+/// Two-way sync mode that compares content hashes against the status record even after a full listing
+/// (for example after an expired sync token), matching token sync's behaviour.
+struct HashCheckedTwoWay {
+    recorded: HashMap<String, ItemHash>,
+}
+
+impl Mode for HashCheckedTwoWay {
+    fn decide_collection_action(
+        &self,
+        a_exists: bool,
+        b_exists: bool,
+        in_status: bool,
+    ) -> CollectionDecision {
+        TwoWaySync.decide_collection_action(a_exists, b_exists, in_status)
+    }
+
+    fn decide_item_action(
+        &self,
+        side_a: Option<SideState>,
+        side_b: Option<SideState>,
+        previous: Option<ItemPairStatus>,
+        mapping: &Arc<ResolvedMapping>,
+    ) -> Option<ItemOp> {
+        let live_a = side_a.as_ref().map(|s| s.state().version.clone());
+        let live_b = side_b.as_ref().map(|s| s.state().version.clone());
+        let has_prev = previous.is_some();
+        let demote = |s: SideState| match s {
+            SideState::Changed { state, .. }
+                if has_prev && self.recorded.get(&state.uid) == Some(&state.hash) =>
+            {
+                SideState::Unchanged { state }
+            }
+            other => other,
+        };
+        let mut op = TwoWaySync.decide_item_action(
+            side_a.map(demote),
+            side_b.map(demote),
+            previous,
+            mapping,
+        )?;
+        // When the losing side only changed its ETag, `TwoWaySync` targets the stale status ETag.
+        // Replace it with the live version just read so the conditional update succeeds.
+        if let ItemOp::Write(ref mut w) = op
+            && let StorageWrite::Update { ref mut target } = w.storage_write
+        {
+            let live = match w.target_side {
+                Side::A => live_a,
+                Side::B => live_b,
+            };
+            if let Some(v) = live {
+                *target = v;
+            }
+        }
+        Some(op)
+    }
+
+    fn decide_property_action(
+        &self,
+        property: Property,
+        value_a: Option<String>,
+        value_b: Option<String>,
+        previous: Option<String>,
+    ) -> Option<PropertyOp> {
+        TwoWaySync.decide_property_action(property, value_a, value_b, previous)
+    }
+}
+
+/// Removes a temporary status copy created during read-only preview migrations.
+struct TempStatus(Option<PathBuf>);
+
+impl Drop for TempStatus {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(&p);
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let mut side = p.clone().into_os_string();
+                side.push(suffix);
+                let _ = std::fs::remove_file(side);
+            }
+        }
+    }
+}
+
+struct PreparedStatus {
+    path: PathBuf,
+    _temp: TempStatus,
+    recorded: HashMap<String, ItemHash>,
+}
+
+/// Short human-readable summary of a caught panic payload.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic".to_owned()
+    }
+}
+
+/// Rewrites an item href's collection prefix when the collection spelling changed.
+fn rewrite_item_prefix(href: &str, old_coll: &str, new_coll: &str) -> Option<String> {
+    let old_prefix = format!("{}/", old_coll.trim_end_matches('/'));
+    let new_prefix = format!("{}/", new_coll.trim_end_matches('/'));
+    if old_prefix == new_prefix {
+        return None;
+    }
+    href.strip_prefix(&old_prefix)
+        .map(|rest| format!("{new_prefix}{rest}"))
+}
+
 // ---- helpers --------------------------------------------------------------------------------------
 
 /// The title of an event: its first SUMMARY (unfolded, unescaped for commas).
 pub fn title(item: &Item) -> String {
-    let raw = item.as_str().replace("\r\n ", "").replace("\r\n\t", "");
+    let raw = item
+        .as_str()
+        .replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "");
     raw.lines()
         .find_map(|l| {
             let l = l.trim_end_matches('\r');
             let (name, value) = l.split_once(':')?;
-            (name == "SUMMARY" || name.starts_with("SUMMARY;")).then(|| {
+            let prop = name.split(';').next().unwrap_or(name);
+            prop.eq_ignore_ascii_case("SUMMARY").then(|| {
                 value
                     .replace("\\,", ",")
                     .replace("\\;", ";")
@@ -302,10 +426,34 @@ fn err(prefix: &str, e: &dyn std::fmt::Debug, tap: &Tap) -> EngineError {
     }
 }
 
-/// The uid an execution error names: `... (uid: x1): ...`.
-fn error_uid(text: &str) -> Option<&str> {
+/// Finds a typed [`crate::mailsafe::RefusedEdit`] anywhere in an error's source chain.
+fn find_refused_edit<'a>(
+    mut e: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a crate::mailsafe::RefusedEdit> {
+    loop {
+        if let Some(r) = e.downcast_ref::<crate::mailsafe::RefusedEdit>() {
+            return Some(r);
+        }
+        e = e.source()?;
+    }
+}
+
+/// The uid an execution error names: `... (uid: x1): ...`. Matches known planned UIDs first so UIDs
+/// containing `)` are never truncated.
+fn error_uid<'a>(text: &'a str, ops: &'a [Planned]) -> Option<&'a str> {
+    let mut best: Option<&'a str> = None;
+    for op in ops {
+        let needle = format!("(uid: {})", op.uid);
+        let matches = text.contains(&format!("{needle}: ")) || text.ends_with(&needle);
+        if matches && best.is_none_or(|b| op.uid.len() > b.len()) {
+            best = Some(op.uid.as_str());
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
     let i = text.find("(uid: ")? + 6;
-    let j = text[i..].find(')')? + i;
+    let j = text[i..].find("): ").or_else(|| text[i..].find(')'))? + i;
     Some(&text[i..j])
 }
 
@@ -409,6 +557,212 @@ impl VEngine {
 
     fn clear_marks(&self, pair: &PairId) {
         let _ = std::fs::remove_file(self.marks_path(pair));
+    }
+
+    /// Inspects a pair's `.status` file before `vstorage` opens it:
+    /// * loads recorded item hashes for `HashCheckedTwoWay`;
+    /// * carries over changed spellings of the same normalized collection addresses (in place when
+    ///   `write` is true, on a temporary copy when `write` is false);
+    /// * returns a readable stop reason if the file holds a different mapping or cannot be migrated.
+    fn prepare_status(
+        &self,
+        pair: &PairId,
+        ours_href: &str,
+        theirs_href: &str,
+        write: bool,
+    ) -> Result<PreparedStatus, String> {
+        let path = self.status_path(pair);
+        if !path.exists() {
+            return Ok(PreparedStatus {
+                path,
+                _temp: TempStatus(None),
+                recorded: HashMap::new(),
+            });
+        }
+        let ro = Connection::open_thread_safe_with_flags(
+            &path,
+            OpenFlags::new().with_read_only().with_full_mutex(),
+        )
+        .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+        let has_table = |conn: &ConnectionThreadSafe, name: &str| -> Result<bool, String> {
+            let mut st = conn
+                .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .map_err(|e| format!("The saved sync record could not be checked: {e}."))?;
+            st.bind((1, name))
+                .map_err(|e| format!("The saved sync record could not be checked: {e}."))?;
+            Ok(st
+                .next()
+                .map_err(|e| format!("The saved sync record could not be checked: {e}."))?
+                == State::Row)
+        };
+        if !has_table(&ro, "collections")? {
+            return Ok(PreparedStatus {
+                path,
+                _temp: TempStatus(None),
+                recorded: HashMap::new(),
+            });
+        }
+        let mut rows: Vec<(i64, String, String)> = Vec::new();
+        {
+            let mut st = ro
+                .prepare("SELECT uid, href_a, href_b FROM collections")
+                .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+            while st
+                .next()
+                .map_err(|e| format!("The saved sync record could not be read: {e}."))?
+                == State::Row
+            {
+                let uid = st
+                    .read::<i64, _>("uid")
+                    .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+                let href_a = st
+                    .read::<String, _>("href_a")
+                    .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+                let href_b = st
+                    .read::<String, _>("href_b")
+                    .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+                rows.push((uid, href_a, href_b));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(PreparedStatus {
+                path,
+                _temp: TempStatus(None),
+                recorded: HashMap::new(),
+            });
+        }
+        if rows.len() > 1 {
+            return Err(
+                "The saved sync record holds more than one calendar mapping and cannot be carried over automatically."
+                    .into(),
+            );
+        }
+        let (mapping_uid, old_a, old_b) = rows.remove(0);
+        if norm_href(&old_a) != norm_href(ours_href) || norm_href(&old_b) != norm_href(theirs_href)
+        {
+            return Err(format!(
+                "The saved sync record points to different calendars ({old_a} and {old_b}) instead of ({ours_href} and {theirs_href})."
+            ));
+        }
+
+        let mut recorded = HashMap::new();
+        let has_items = has_table(&ro, "items")?;
+        if has_items {
+            let mut st = ro
+                .prepare("SELECT ident, hash FROM items WHERE mapping_uid = ?")
+                .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+            st.bind((1, mapping_uid))
+                .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+            while st
+                .next()
+                .map_err(|e| format!("The saved sync record could not be read: {e}."))?
+                == State::Row
+            {
+                let ident = st
+                    .read::<String, _>("ident")
+                    .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+                let hash_str = st
+                    .read::<String, _>("hash")
+                    .map_err(|e| format!("The saved sync record could not be read: {e}."))?;
+                if let Ok(hash) = hash_str.parse::<ItemHash>() {
+                    recorded.insert(ident, hash);
+                }
+            }
+        }
+        drop(ro);
+
+        if old_a == ours_href && old_b == theirs_href {
+            return Ok(PreparedStatus {
+                path,
+                _temp: TempStatus(None),
+                recorded,
+            });
+        }
+
+        // Same normalized calendars, different spelling: carry over in place (execute) or on a temp copy (plan).
+        let (target_path, temp) = if write {
+            (path, TempStatus(None))
+        } else {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let copy = self.status_dir.join(format!("{pair}.preview-{n}.status"));
+            std::fs::copy(&path, &copy).map_err(|e| {
+                format!("The saved sync record could not be copied to check the new address: {e}.")
+            })?;
+            (copy.clone(), TempStatus(Some(copy)))
+        };
+
+        let rw = Connection::open_thread_safe_with_flags(
+            &target_path,
+            OpenFlags::new().with_read_write().with_full_mutex(),
+        )
+        .map_err(|e| {
+            format!("The saved sync record could not be updated for the new address spelling: {e}.")
+        })?;
+        rw.execute("BEGIN IMMEDIATE").map_err(|e| {
+            format!("The saved sync record could not be updated for the new address spelling: {e}.")
+        })?;
+        let migrate = (|| -> Result<(), sqlite::Error> {
+            {
+                let mut st =
+                    rw.prepare("UPDATE collections SET href_a = ?, href_b = ? WHERE uid = ?")?;
+                st.bind((1, ours_href))?;
+                st.bind((2, theirs_href))?;
+                st.bind((3, mapping_uid))?;
+                st.next()?;
+            }
+            if has_items {
+                let mut updates: Vec<(String, String, String)> = Vec::new();
+                {
+                    let mut st = rw
+                        .prepare("SELECT ident, href_a, href_b FROM items WHERE mapping_uid = ?")?;
+                    st.bind((1, mapping_uid))?;
+                    while st.next()? == State::Row {
+                        let ident = st.read::<String, _>("ident")?;
+                        let ha = st.read::<String, _>("href_a")?;
+                        let hb = st.read::<String, _>("href_b")?;
+                        let new_ha = rewrite_item_prefix(&ha, &old_a, ours_href);
+                        let new_hb = rewrite_item_prefix(&hb, &old_b, theirs_href);
+                        if new_ha.is_some() || new_hb.is_some() {
+                            updates.push((ident, new_ha.unwrap_or(ha), new_hb.unwrap_or(hb)));
+                        }
+                    }
+                }
+                for (ident, ha, hb) in updates {
+                    let mut st = rw.prepare(
+                        "UPDATE items SET href_a = ?, href_b = ? WHERE ident = ? AND mapping_uid = ?",
+                    )?;
+                    st.bind((1, ha.as_str()))?;
+                    st.bind((2, hb.as_str()))?;
+                    st.bind((3, ident.as_str()))?;
+                    st.bind((4, mapping_uid))?;
+                    st.next()?;
+                }
+            }
+            Ok(())
+        })();
+        match migrate {
+            Ok(()) => {
+                rw.execute("COMMIT").map_err(|e| {
+                    let _ = rw.execute("ROLLBACK");
+                    format!(
+                        "The saved sync record could not be updated for the new address spelling: {e}."
+                    )
+                })?;
+            }
+            Err(e) => {
+                let _ = rw.execute("ROLLBACK");
+                return Err(format!(
+                    "The saved sync record could not be updated for the new address spelling: {e}."
+                ));
+            }
+        }
+        drop(rw);
+        Ok(PreparedStatus {
+            path: target_path,
+            _temp: temp,
+            recorded,
+        })
     }
 
     /// Where the calendars of a server are listed from, by one discovery mode: the home itself, or the calendar
@@ -723,6 +1077,7 @@ impl VEngine {
         ours_href: &str,
         theirs_href: &str,
         allow_empty: bool,
+        recorded: HashMap<String, ItemHash>,
     ) -> StoragePair {
         let on_empty = if allow_empty {
             OnEmpty::Sync
@@ -742,7 +1097,7 @@ impl VEngine {
         .on_empty(on_empty)
         .on_delete(OnDelete::Skip);
         StoragePair::new(a, b)
-            .with_mode(Arc::new(TwoWaySync))
+            .with_mode(Arc::new(HashCheckedTwoWay { recorded }))
             .on_empty(on_empty)
             .on_delete(OnDelete::Skip)
             .sync_properties(false)
@@ -781,12 +1136,34 @@ impl VEngine {
                 status: None,
             });
         }
+        let prepared = match self.prepare_status(&pr.pair, ours_href, theirs_href, create) {
+            Ok(p) => p,
+            Err(why) => {
+                let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone(), true);
+                let b =
+                    Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone(), false);
+                return Ok(Planned1 {
+                    a,
+                    b,
+                    plan: PairPlan {
+                        pair: Some(pr.pair),
+                        blocked: Some(Block::Stopped(why)),
+                        ..PairPlan::default()
+                    },
+                    batch: None,
+                    lost: HashMap::new(),
+                    status: None,
+                });
+            }
+        };
         let status = if create {
-            Some(Arc::new(StatusDatabase::open_or_create(&path).map_err(
-                |e| EngineError::other(format!("the record of what was already copied: {e}")),
-            )?))
+            Some(Arc::new(
+                StatusDatabase::open_or_create(&prepared.path).map_err(|e| {
+                    EngineError::other(format!("the record of what was already copied: {e}"))
+                })?,
+            ))
         } else {
-            StatusDatabase::open(&path)
+            StatusDatabase::open(&prepared.path)
                 .map_err(|e| {
                     EngineError::other(format!("the record of what was already copied: {e}"))
                 })?
@@ -802,6 +1179,7 @@ impl VEngine {
             ours_href,
             theirs_href,
             allow_empty,
+            prepared.recorded,
         );
         let errors_before = sides.tap.listing_errors_len();
         let mut stream = Plan::new(pair.clone(), status.clone())
@@ -831,9 +1209,11 @@ impl VEngine {
         let mut lost = HashMap::new();
         let mut kept = None;
         if incomplete.is_none() {
+            let mut stale = false;
             for batch in batches {
                 if batch.stale_uids() > 0 {
-                    // a mapping dropped from a run would flush the pair's rows: never run a pair without its mapping
+                    // A mapping dropped from a run would either flush the pair's rows or panic inside vstorage.
+                    stale = true;
                     continue;
                 }
                 for op in batch.items() {
@@ -841,6 +1221,14 @@ impl VEngine {
                         .await;
                 }
                 kept = Some(batch);
+            }
+            if stale {
+                plan.ops.clear();
+                plan.blocked = Some(Block::Stopped(
+                    "The saved sync record does not match this calendar's address; stop and check it before switching on again."
+                        .into(),
+                ));
+                kept = None;
             }
         }
         let in_removals = plan
@@ -1030,11 +1418,21 @@ impl Engine for VEngine {
                     // our calendar does not exist yet: a preview writes nothing, not even an empty calendar.
                     // Everything of theirs would be added to ours.
                     let errors_before = sides.tap.listing_errors_len();
-                    let items = sides
-                        .b
-                        .get_all_items(&found_theirs.href)
-                        .await
-                        .map_err(|e| err("reading the calendar of theirs", &e, &sides.tap))?;
+                    let items = match sides.b.get_all_items(&found_theirs.href).await {
+                        Ok(items) => items,
+                        Err(e) => {
+                            let ee = err("reading the calendar of theirs", &e, &sides.tap);
+                            if ee.fault.refused() {
+                                return Err(ee);
+                            }
+                            plans.push(PairPlan {
+                                pair: Some(pr.pair),
+                                blocked: Some(Block::Failed(ee.message)),
+                                ..PairPlan::default()
+                            });
+                            continue;
+                        }
+                    };
                     if let Some(code) = sides.tap.listing_error_since(errors_before) {
                         plans.push(PairPlan {
                             pair: Some(pr.pair),
@@ -1068,6 +1466,10 @@ impl Engine for VEngine {
         Ok(plans)
     }
 
+    fn save_marks(&self, pair: &PairId, marks: &(String, String)) {
+        self.write_marks(pair, marks);
+    }
+
     async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
         let stop = gate.stop_flag();
         let stopped_report = || Report {
@@ -1082,6 +1484,7 @@ impl Engine for VEngine {
                     outcome: Outcome::Stopped,
                     done: Vec::new(),
                     skipped: false,
+                    marks: None,
                 })
                 .collect(),
             backoff: None,
@@ -1108,6 +1511,7 @@ impl Engine for VEngine {
                 outcome,
                 done: Vec::new(),
                 skipped: is_skipped,
+                marks: None,
             };
             let blank = PairPlan {
                 pair: Some(pr.pair),
@@ -1193,110 +1597,110 @@ impl Engine for VEngine {
                 }
                 seen[idx] = Some(marks);
             }
-            let mut planned = match self
-                .plan_pair(
-                    &sides,
-                    pr,
-                    &ours_href,
-                    &t.href,
-                    run.winner,
-                    true,
-                    run.allow_empty,
-                    run.limit,
-                )
-                .await
-            {
-                Ok(p) => p,
-                Err(_) if gate.stopped() => {
-                    reports.push(report(blank, Outcome::Stopped, false));
-                    continue;
-                }
-                Err(e) if e.fault.refused() => return Err(e),
-                Err(e) => {
-                    reports.push(report(
-                        blank,
-                        Outcome::Blocked(Block::Failed(e.message)),
-                        false,
-                    ));
-                    continue;
-                }
-            };
-            if planned.plan.base_missing && pr.expect_base {
-                reports.push(report(
-                    planned.plan,
-                    Outcome::Blocked(Block::BaseMissing),
-                    false,
-                ));
-                continue;
-            }
-            if let Some(b) = planned.plan.blocked.clone() {
-                reports.push(report(planned.plan, Outcome::Blocked(b), false));
-                continue;
-            }
-            if gate.stopped() {
-                reports.push(report(planned.plan, Outcome::Stopped, false));
-                continue;
-            }
-            match gate.decide(&planned.plan) {
-                Decision::Execute => {}
-                Decision::Hold(why) => {
-                    reports.push(report(planned.plan, Outcome::Held(why), false));
-                    continue;
-                }
-                Decision::Fail(why) => {
-                    reports.push(report(
+            let pair_res = AssertUnwindSafe(async {
+                let mut planned = match self
+                    .plan_pair(
+                        &sides,
+                        pr,
+                        &ours_href,
+                        &t.href,
+                        run.winner,
+                        true,
+                        run.allow_empty,
+                        run.limit,
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(_) if gate.stopped() => {
+                        return Ok(report(blank.clone(), Outcome::Stopped, false));
+                    }
+                    Err(e) if e.fault.refused() => return Err(e),
+                    Err(e) => {
+                        return Ok(report(
+                            blank.clone(),
+                            Outcome::Blocked(Block::Failed(e.message)),
+                            false,
+                        ));
+                    }
+                };
+                if planned.plan.base_missing && pr.expect_base {
+                    return Ok(report(
                         planned.plan,
-                        Outcome::Blocked(Block::Failed(why)),
+                        Outcome::Blocked(Block::BaseMissing),
                         false,
                     ));
-                    continue;
                 }
-            }
-            struct FinishGuard<'a> {
-                gate: &'a dyn Gate,
-                pair: Option<PairId>,
-            }
-            impl Drop for FinishGuard<'_> {
-                fn drop(&mut self) {
-                    self.gate.finish(self.pair);
+                if let Some(b) = planned.plan.blocked.clone() {
+                    return Ok(report(planned.plan, Outcome::Blocked(b), false));
                 }
-            }
-            let _finish = FinishGuard {
-                gate,
-                pair: planned.plan.pair,
-            };
-            let Some(mut batch) = planned.batch.take() else {
-                reports.push(report(planned.plan, Outcome::Done, false));
-                continue;
-            };
-            resolve_batch(&mut batch, &KeepSide(run.winner));
-            let status = planned.status.clone().expect("created when executing");
-            let executor = Executor::new(planned.a.clone(), planned.b.clone(), status);
-            let result = executor.execute_batch(batch).await;
-            let mut errors: HashMap<String, String> = HashMap::new();
-            let mut pair_level: Option<String> = None;
-            match result {
-                Ok(list) => {
-                    for e in list {
-                        let text = e.to_string();
-                        let text = match std::error::Error::source(&e) {
-                            Some(src) => format!("{text} ({src:?})"),
-                            None => text,
-                        };
-                        let text: String = text.chars().take(400).collect();
-                        match error_uid(&text) {
-                            Some(uid) => {
-                                errors.insert(uid.to_owned(), text);
-                            }
-                            None => pair_level = pair_level.or(Some(text)),
-                        }
+                if gate.stopped() {
+                    return Ok(report(planned.plan, Outcome::Stopped, false));
+                }
+                match gate.decide(&planned.plan) {
+                    Decision::Execute => {}
+                    Decision::Hold(why) => {
+                        return Ok(report(planned.plan, Outcome::Held(why), false));
+                    }
+                    Decision::Fail(why) => {
+                        return Ok(report(
+                            planned.plan,
+                            Outcome::Blocked(Block::Failed(why)),
+                            false,
+                        ));
                     }
                 }
-                Err(e) => {
-                    if stop.load(Ordering::SeqCst) {
-                        reports.push(report(planned.plan, Outcome::Stopped, false));
-                    } else {
-                        reports.push(report(
+                struct FinishGuard<'a> {
+                    gate: &'a dyn Gate,
+                    pair: Option<PairId>,
+                }
+                impl Drop for FinishGuard<'_> {
+                    fn drop(&mut self) {
+                        self.gate.finish(self.pair);
+                    }
+                }
+                let _finish = FinishGuard {
+                    gate,
+                    pair: planned.plan.pair,
+                };
+                let Some(mut batch) = planned.batch.take() else {
+                    return Ok(report(planned.plan, Outcome::Done, false));
+                };
+                resolve_batch(&mut batch, &KeepSide(run.winner));
+                let status = planned.status.clone().expect("created when executing");
+                let executor = Executor::new(planned.a.clone(), planned.b.clone(), status);
+                let result = executor.execute_batch(batch).await;
+                let mut errors: HashMap<String, (String, bool)> = HashMap::new();
+                let mut pair_level: Option<String> = None;
+                match result {
+                    Ok(list) => {
+                        for e in list {
+                            if let Some(refused) = find_refused_edit(&e) {
+                                errors.insert(
+                                    refused.uid.clone(),
+                                    (refused.message.to_owned(), true),
+                                );
+                                continue;
+                            }
+                            let text = e.to_string();
+                            let text = match std::error::Error::source(&e) {
+                                Some(src) => format!("{text} ({src:?})"),
+                                None => text,
+                            };
+                            let text: String = text.chars().take(400).collect();
+                            match error_uid(&text, &planned.plan.ops) {
+                                Some(uid) => {
+                                    errors.insert(uid.to_owned(), (text, false));
+                                }
+                                None => pair_level = pair_level.or(Some(text)),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if stop.load(Ordering::SeqCst) {
+                            return Ok(report(planned.plan, Outcome::Stopped, false));
+                        }
+                        return Ok(report(
                             planned.plan,
                             Outcome::Blocked(Block::Failed(format!(
                                 "the record of what was already copied: {e}"
@@ -1304,48 +1708,73 @@ impl Engine for VEngine {
                             false,
                         ));
                     }
-                    continue;
+                }
+                // an operation refused by the stop flag did not happen and is no failure
+                let stopped_now = stop.load(Ordering::SeqCst);
+                let mut done = Vec::new();
+                for op in &planned.plan.ops {
+                    let (error, held) = match errors.get(&op.uid) {
+                        Some((msg, held)) => (Some(msg.clone()), *held),
+                        None => (None, false),
+                    };
+                    if stopped_now && error.as_deref().is_some_and(|t| t.contains(STOPPED_TEXT)) {
+                        continue;
+                    }
+                    done.push(Done {
+                        planned: op.clone(),
+                        lost: (op.op == Op::Conflict)
+                            .then(|| planned.lost.get(&op.uid).cloned())
+                            .flatten(),
+                        error,
+                        held,
+                    });
+                }
+                let outcome = batch_outcome(stopped_now, pair_level);
+                Ok(PairReport {
+                    plan: planned.plan,
+                    outcome,
+                    done,
+                    skipped: false,
+                    marks: None,
+                })
+            })
+            .catch_unwind()
+            .await;
+
+            match pair_res {
+                Ok(Ok(pr_report)) => reports.push(pr_report),
+                Ok(Err(e)) => return Err(e),
+                Err(payload) => {
+                    let msg = panic_text(payload);
+                    log::error!("pair {} panicked: {msg}", pr.pair);
+                    reports.push(report(
+                        blank,
+                        Outcome::Blocked(Block::Failed(format!("internal error: {msg}"))),
+                        false,
+                    ));
                 }
             }
-            // an operation refused by the stop flag did not happen and is no failure
-            let stopped_now = stop.load(Ordering::SeqCst);
-            let mut done = Vec::new();
-            for op in &planned.plan.ops {
-                let error = errors.get(&op.uid).cloned();
-                if stopped_now && error.as_deref().is_some_and(|t| t.contains(STOPPED_TEXT)) {
-                    continue;
-                }
-                done.push(Done {
-                    planned: op.clone(),
-                    lost: (op.op == Op::Conflict)
-                        .then(|| planned.lost.get(&op.uid).cloned())
-                        .flatten(),
-                    error,
-                });
-            }
-            let outcome = batch_outcome(stopped_now, pair_level);
-            reports.push(PairReport {
-                plan: planned.plan,
-                outcome,
-                done,
-                skipped: false,
-            });
         }
         // The markers are kept only for a pair that ran through without a single real failure (held server-scheduled
         // events stay quiet until either side changes); any other end forgets them, so the next run looks again.
+        // When the caller defers marks, newly observed clean markers are returned for the caller to save AFTER it
+        // writes the pair's activity record.
+        let defer = gate.defers_marks();
         for (idx, pr) in run.pairs.iter().enumerate() {
             if skipped[idx] {
                 continue;
             }
             let clean = reports.get(idx).is_some_and(|r| {
                 matches!(r.outcome, Outcome::Done)
-                    && r.done.iter().all(|d| {
-                        d.error
-                            .as_deref()
-                            .is_none_or(crate::mailsafe::is_held_event)
-                    })
+                    && r.done.iter().all(|d| d.error.is_none() || d.held)
             });
             match (&seen[idx], clean) {
+                (Some(marks), true) if defer => {
+                    self.clear_marks(&pr.pair);
+                    if let Some(r) = reports.get_mut(idx) {
+                        r.marks = Some(marks.clone());
+                    }
+                }
                 (Some(marks), true) => self.write_marks(&pr.pair, marks),
                 _ => self.clear_marks(&pr.pair),
             }

@@ -8,12 +8,15 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
+
+use futures_util::FutureExt;
 
 use cal::change::Change;
 use cal::convention::agent::{Context, Refusal};
@@ -354,7 +357,9 @@ struct RunGate {
 /// Why a calendar cannot run even when the person says yes; the other blocks are lifted by that yes.
 fn cannot_run(block: &Block) -> Option<&str> {
     match block {
-        Block::Incomplete(why) | Block::Gone(why) | Block::Failed(why) => Some(why),
+        Block::Incomplete(why) | Block::Gone(why) | Block::Stopped(why) | Block::Failed(why) => {
+            Some(why)
+        }
         Block::Emptied(_) | Block::BaseMissing => None,
     }
 }
@@ -389,6 +394,9 @@ impl Gate for RunGate {
         if pairs.0 == pair {
             pairs.0 = None;
         }
+    }
+    fn defers_marks(&self) -> bool {
+        true
     }
     fn decide(&self, plan: &PairPlan) -> Decision {
         {
@@ -612,7 +620,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let mut theirs_ids: HashMap<(ConnectionId, String), CalendarId> = HashMap::new();
         for c in &conns {
             for t in rec.theirs_calendars(&c.id).await? {
-                theirs_ids.insert((c.id, t.url.clone()), t.id);
+                theirs_ids.insert((c.id, crate::vengine::norm_href(&t.url)), t.id);
                 calendars.push(CalView::of(&t));
             }
         }
@@ -633,7 +641,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .iter()
             .map(|p| {
                 let theirs = theirs_ids
-                    .get(&(p.connection, p.theirs.value.clone()))
+                    .get(&(p.connection, crate::vengine::norm_href(&p.theirs.value)))
                     .copied();
                 let last = (p.state == PairState::Live)
                     .then(|| by_conn.get(&p.connection).copied().flatten())
@@ -909,7 +917,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             let blocked_kind = plan.and_then(|x| x.blocked.as_ref());
             let blocked = blocked_kind.and_then(cannot_run).is_some();
             let stopped = p.state == PairState::Stopped
-                || matches!(blocked_kind, Some(Block::Gone(_) | Block::BaseMissing));
+                || matches!(
+                    blocked_kind,
+                    Some(Block::Gone(_) | Block::Stopped(_) | Block::BaseMissing)
+                );
             let held = p
                 .reason
                 .clone()
@@ -917,6 +928,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .or_else(|| match blocked_kind.cloned() {
                     Some(Block::Emptied(m))
                     | Some(Block::Gone(m))
+                    | Some(Block::Stopped(m))
                     | Some(Block::Incomplete(m))
                     | Some(Block::Failed(m)) => Some(m),
                     Some(Block::BaseMissing) => {
@@ -1313,11 +1325,20 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             matches!(mode, Mode::Approved(..)),
             matches!(mode, Mode::Scheduled).then_some(limit),
         );
-        let result = self.inner.engine.execute(&run, &gate).await;
-        *ctl.writing.lock().expect("lock") = None;
+        struct WritingGuard<'a>(&'a Ctl);
+        impl Drop for WritingGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.writing.lock().expect("lock") = None;
+            }
+        }
+        let _writing_guard = WritingGuard(&ctl);
+        let result = AssertUnwindSafe(self.inner.engine.execute(&run, &gate))
+            .catch_unwind()
+            .await;
+        drop(_writing_guard);
         let report = match result {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 if winner == Winner::Theirs {
                     for row in &pairs {
                         self.pair_waits(
@@ -1330,6 +1351,30 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     }
                 }
                 return self.failed(&conn, &e).await;
+            }
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unexpected panic".to_owned()
+                };
+                log::error!("connection {} run panicked: {msg}", conn.id);
+                if winner == Winner::Theirs {
+                    for row in &pairs {
+                        self.pair_waits(
+                            &conn,
+                            row,
+                            PairState::Held,
+                            "Could not finish keeping the other account's version; nothing else was overwritten and it waits for you to look.",
+                        )
+                        .await?;
+                    }
+                }
+                return self
+                    .failed(&conn, &EngineError::other(format!("internal error: {msg}")))
+                    .await;
             }
         };
         let mut out = RunResult {
@@ -1350,6 +1395,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             let (rows, err) = self
                 .record_pair(&conn, row, pr, run_id, winner, gen_before)
                 .await?;
+            // Persist deferred change markers ONLY after the activity record is safely written.
+            if let Some(marks) = &pr.marks {
+                self.inner.engine.save_marks(&row.id, marks);
+            }
             copied += pr.done.iter().filter(|d| d.error.is_none()).count() as u32;
             out.rows.extend(rows);
             if run_error.is_none() {
@@ -1467,7 +1516,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     let why = "the record of what was already copied is missing; press Check and switch on again to see what would happen";
                     self.pair_waits(conn, pair, PairState::Stopped, why).await?;
                 }
-                Block::Gone(why) => {
+                Block::Gone(why) | Block::Stopped(why) => {
                     self.pair_waits(conn, pair, PairState::Stopped, why).await?;
                 }
                 Block::Failed(text) => {
@@ -1797,7 +1846,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .pairs_of(connection)
             .await?
             .iter()
-            .map(|p| p.theirs.value.clone())
+            .map(|p| crate::vengine::norm_href(&p.theirs.value))
             .collect();
         if rec
             .pairs_of(connection)
@@ -1814,7 +1863,10 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             .theirs_calendars(connection)
             .await?
             .into_iter()
-            .find(|t| t.name.to_lowercase() == cal.name.to_lowercase() && !taken.contains(&t.url))
+            .find(|t| {
+                t.name.to_lowercase() == cal.name.to_lowercase()
+                    && !taken.contains(&crate::vengine::norm_href(&t.url))
+            })
             .ok_or_else(|| {
                 SvcError::named(
                     Refusal::conflict(format!(
@@ -2076,12 +2128,19 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let svc = self.clone();
         let id = *connection;
         tokio::spawn(async move {
+            struct TaskGuard(Arc<Ctl>);
+            impl Drop for TaskGuard {
+                fn drop(&mut self) {
+                    self.0.task.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = TaskGuard(svc.ctl(&id));
             let person = svc.inner.rec.connection(&id).await.ok().map(|c| c.person);
             if let Some(p) = person {
                 svc.ensure_push(p);
             }
             svc.timer(id).await;
-            svc.ctl(&id).task.store(false, Ordering::SeqCst);
+            drop(_guard);
             if let Some(p) = person {
                 svc.release_push(p).await;
             }
@@ -2139,12 +2198,29 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 }
             }
             runs += 1;
-            if runs.is_multiple_of(self.inner.settings.rediscover_every) {
-                let _ = self.refresh(&id).await;
+            if runs.is_multiple_of(self.inner.settings.rediscover_every)
+                && let Err(payload) = AssertUnwindSafe(self.refresh(&id)).catch_unwind().await
+            {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unexpected panic".to_owned()
+                };
+                log::error!("connection {id} refresh panicked: {msg}");
+                if let Ok(conn) = self.inner.rec.connection(&id).await {
+                    let _ = self
+                        .failed(&conn, &EngineError::other(format!("internal error: {msg}")))
+                        .await;
+                }
             }
             let cx = rule_cx("cal.g.timer");
-            let next = match self.run_now(&cx, &id).await {
-                Ok(r) => {
+            let next = match AssertUnwindSafe(self.run_now(&cx, &id))
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(r)) => {
                     if let Some(b) = r.backoff.filter(|_| r.asked_to_wait) {
                         hold = tokio::time::Instant::now() + b.min(Duration::from_secs(3600));
                     }
@@ -2164,8 +2240,25 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                         }
                     }
                 }
-                Err(e) if e.refusal.code == cal::convention::agent::Code::Conflict => return,
-                Err(_) => {
+                Ok(Err(e)) if e.refusal.code == cal::convention::agent::Code::Conflict => return,
+                Ok(Err(_)) => {
+                    failures += 1;
+                    self.inner.settings.interval * failures.min(6)
+                }
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_owned()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unexpected panic".to_owned()
+                    };
+                    log::error!("connection {id} timer run panicked: {msg}");
+                    if let Ok(conn) = self.inner.rec.connection(&id).await {
+                        let _ = self
+                            .failed(&conn, &EngineError::other(format!("internal error: {msg}")))
+                            .await;
+                    }
                     failures += 1;
                     self.inner.settings.interval * failures.min(6)
                 }

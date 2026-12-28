@@ -79,6 +79,16 @@ struct Store {
     sync_404_propstat: bool,
     /// include an absolute `<D:href>` for the collection itself with 404 getetag propstat in Depth 1 PROPFIND
     propfind_self_404_abs: bool,
+    /// for this filename in Depth 1 PROPFIND, emit 404 `getcontenttype` propstat BEFORE 200 `getetag` propstat
+    propfind_404_ct_before_200_etag: Option<String>,
+    /// for this filename in Depth 1 PROPFIND, emit 200 `getcontenttype` propstat BEFORE 404 `getetag` propstat
+    propfind_200_ct_before_404_etag: Option<String>,
+    /// emit a 403 `getcontenttype` propstat for the collection itself in Depth 1 PROPFIND
+    propfind_self_403_opt: bool,
+    /// fail Depth 1 PROPFIND on these calendar hrefs with HTTP 500
+    fail_propfind_cals: Vec<String>,
+    /// fail Depth 1 PROPFIND on these calendar hrefs with HTTP 401
+    unauth_propfind_cals: Vec<String>,
 }
 
 struct Fake {
@@ -306,7 +316,12 @@ async fn handle(
         let mut r = String::new();
         for (href, cal) in &st.cals {
             // a change marker is the number of changes the calendar has seen
-            let n = st.changes.iter().filter(|(_, h, _, _)| h == href).count();
+            let h_norm = norm_href(href);
+            let n = st
+                .changes
+                .iter()
+                .filter(|(_, h, _, _)| norm_href(h) == h_norm)
+                .count();
             let mut marks = String::new();
             if st.ctag {
                 marks.push_str(&format!(
@@ -332,6 +347,11 @@ async fn handle(
         return StatusCode::NOT_FOUND.into_response();
     };
     let cal_href = st.cals[i].0.clone();
+    let cal_prefix = if cal_href.ends_with('/') {
+        cal_href.clone()
+    } else {
+        format!("{cal_href}/")
+    };
     let file = norm
         .strip_prefix(&norm_href(&cal_href))
         .map(|f| f.trim_start_matches('/').to_owned())
@@ -341,7 +361,10 @@ async fn handle(
             "<D:response><D:href>{cal_href}</D:href><D:propstat><D:prop><C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
         )),
         "PROPFIND" if file.is_empty() => {
-            if st.fail_propfind_cal {
+            if st.unauth_propfind_cals.iter().any(|h| norm_href(h) == norm) {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if st.fail_propfind_cal || st.fail_propfind_cals.iter().any(|h| norm_href(h) == norm) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
             let mut r = String::new();
@@ -354,6 +377,11 @@ async fn handle(
                     "<D:response><D:href>http://{host}{cal_href}</D:href><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
                 ));
             }
+            if st.propfind_self_403_opt {
+                r.push_str(&format!(
+                    "<D:response><D:href>{cal_href}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop><D:getcontenttype/></D:prop><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>"
+                ));
+            }
             for (name, (etag, _)) in &st.cals[i].1.items {
                 if let Some((bad, code)) = &st.fail_list_entry
                     && bad == name
@@ -363,12 +391,24 @@ async fn handle(
                         .and_then(|s| s.canonical_reason())
                         .unwrap_or("Error");
                     r.push_str(&format!(
-                        "<D:response><D:href>{cal_href}{name}</D:href><D:status>HTTP/1.1 {code} {reason}</D:status></D:response>"
+                        "<D:response><D:href>{cal_prefix}{name}</D:href><D:status>HTTP/1.1 {code} {reason}</D:status></D:response>"
+                    ));
+                    continue;
+                }
+                if st.propfind_404_ct_before_200_etag.as_deref() == Some(name.as_str()) {
+                    r.push_str(&format!(
+                        "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getcontenttype/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                    ));
+                    continue;
+                }
+                if st.propfind_200_ct_before_404_etag.as_deref() == Some(name.as_str()) {
+                    r.push_str(&format!(
+                        "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
                     ));
                     continue;
                 }
                 r.push_str(&format!(
-                    "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                    "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                 ));
             }
             multistatus(&r)
@@ -395,7 +435,7 @@ async fn handle(
                 None => {
                     for (name, (etag, _)) in &st.cals[i].1.items {
                         r.push_str(&format!(
-                            "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                            "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                         ));
                     }
                 }
@@ -408,13 +448,13 @@ async fn handle(
                         seen.push(name);
                         match st.cals[i].1.items.get(name) {
                             Some((etag, _)) => r.push_str(&format!(
-                                "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                                "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
                             )),
                             None if st.sync_404_propstat => r.push_str(&format!(
-                                "<D:response><D:href>{cal_href}{name}</D:href><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
+                                "<D:response><D:href>{cal_prefix}{name}</D:href><D:propstat><D:prop><D:getetag/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"
                             )),
                             None => r.push_str(&format!(
-                                "<D:response><D:href>{cal_href}{name}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
+                                "<D:response><D:href>{cal_prefix}{name}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
                             )),
                         }
                     }
@@ -2112,4 +2152,413 @@ async fn a_missing_status_file_on_scheduled_run_is_not_recreated_empty() {
         !status_file.exists(),
         "missing status file was recreated empty on disk"
     );
+}
+
+#[tokio::test]
+async fn expired_token_full_propfind_with_404_contenttype_before_200_etag_keeps_event_and_missing_etag_holds()
+ {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    theirs.put(T1, "e2.ics", &ics("e2", "Two"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // Expire theirs's sync token and return 404 getcontenttype BEFORE 200 getetag for e1.ics.
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.expired_before = st.rev + 1;
+        st.propfind_404_ct_before_200_etag = Some("e1.ics".into());
+    }
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("expired full propfind");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert_eq!(
+        ours.events(O1),
+        ["e1.ics", "e2.ics"],
+        "e1.ics was dropped and deleted opposite!"
+    );
+
+    // Now return 200 getcontenttype BEFORE 404 getetag: missing usable ETag must hold as Incomplete.
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.propfind_404_ct_before_200_etag = None;
+        st.propfind_200_ct_before_404_etag = Some("e1.ics".into());
+        st.sync_collection = false;
+    }
+    let r2 = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("missing etag full propfind");
+    assert!(
+        matches!(
+            r2.pairs[0].outcome,
+            Outcome::Blocked(calg::engine::Block::Incomplete(_))
+        ),
+        "expected Incomplete for missing usable ETag, got {:?}",
+        r2.pairs[0].outcome
+    );
+    assert_eq!(
+        ours.events(O1),
+        ["e1.ics", "e2.ics"],
+        "missing usable ETag must never delete the opposite event"
+    );
+}
+
+#[tokio::test]
+async fn expired_token_etag_only_change_on_ours_does_not_overwrite_provider_edit() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let orig = ics("e1", "Original");
+    theirs.put(T1, "e1.ics", &orig);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // Expire our sync token, bump only our ETag with identical ICS text, and edit on provider.
+    {
+        let mut st = ours.state.lock().expect("lock");
+        st.expired_before = st.rev + 1;
+    }
+    ours.put(O1, "e1.ics", &orig);
+    theirs.put(T1, "e1.ics", &ics("e1", "Provider edit"));
+
+    let r = engine.execute(&go(true), &gate).await.expect("run");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert!(
+        r.pairs[0].done.iter().any(|d| d.planned.uid == "e1"
+            && d.planned.flow == Flow::In
+            && d.planned.op == Op::Change),
+        "expected ordinary one-sided inbound change, got {:?}",
+        r.pairs[0].done
+    );
+    let our_text = ours.state.lock().expect("lock").cals[0].1.items["e1.ics"]
+        .1
+        .clone();
+    let their_text = theirs.state.lock().expect("lock").cals[0].1.items["e1.ics"]
+        .1
+        .clone();
+    assert!(
+        our_text.contains("Provider edit"),
+        "ours did not receive provider edit: {our_text}"
+    );
+    assert!(
+        their_text.contains("Provider edit"),
+        "provider edit was overwritten by unchanged text: {their_text}"
+    );
+}
+
+#[tokio::test]
+async fn changed_collection_href_spelling_is_carried_over_and_unmigratable_status_stops_pair() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+
+    // Rediscovery drops the trailing slash on theirs AND a new event changes the marker.
+    theirs.state.lock().expect("lock").cals[0].0 = "/dav/cal/t1".into();
+    theirs.put("/dav/cal/t1", "e2.ics", &ics("e2", "Two"));
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("run after trailing slash change");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done after trailing-slash spelling change, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert!(
+        ours.events(O1).contains(&"e2.ics".to_owned()),
+        "e2.ics did not sync after trailing-slash spelling change"
+    );
+
+    // Now test an unmigratable status file: same PairId points at a completely different calendar T2,
+    // alongside a second healthy pair in the same Run.
+    let o2 = "/dav/cal/o2/";
+    let t2 = "/dav/cal/t2/";
+    let o3 = "/dav/cal/o3/";
+    let t3 = "/dav/cal/t3/";
+    ours.state.lock().expect("lock").cals.push((
+        o2.into(),
+        Cal {
+            name: "O2".into(),
+            ..Cal::default()
+        },
+    ));
+    ours.state.lock().expect("lock").cals.push((
+        o3.into(),
+        Cal {
+            name: "O3".into(),
+            ..Cal::default()
+        },
+    ));
+    theirs.state.lock().expect("lock").cals.push((
+        t2.into(),
+        Cal {
+            name: "T2".into(),
+            ..Cal::default()
+        },
+    ));
+    theirs.state.lock().expect("lock").cals.push((
+        t3.into(),
+        Cal {
+            name: "T3".into(),
+            ..Cal::default()
+        },
+    ));
+    theirs.put(t3, "h1.ics", &ics("h1", "Healthy"));
+    let healthy_pair = PairId::mint().expect("id");
+    let run = Run {
+        connection: ConnectionId::mint().expect("id"),
+        endpoints: Endpoints {
+            ours: ours.access(Start::Home, HOME),
+            theirs: theirs.access(Start::Home, HOME),
+        },
+        pairs: vec![
+            PairRun {
+                pair,
+                ours_href: O1.into(),
+                ours_name: "o1".into(),
+                theirs_href: t2.into(),
+                expect_base: true,
+            },
+            PairRun {
+                pair: healthy_pair,
+                ours_href: o3.into(),
+                ours_name: "o3".into(),
+                theirs_href: t3.into(),
+                expect_base: false,
+            },
+        ],
+        winner: Winner::Ours,
+        allow_empty: false,
+        limit: Some((10, 10)),
+    };
+    let r2 = engine.execute(&run, &gate).await.expect("mixed run");
+    assert!(
+        matches!(r2.pairs[0].outcome, Outcome::Blocked(calg::engine::Block::Stopped(ref why)) if !why.is_empty()),
+        "expected mismatched status pair to stop with a readable reason, got {:?}",
+        r2.pairs[0].outcome
+    );
+    assert!(
+        matches!(r2.pairs[1].outcome, Outcome::Done),
+        "healthy sibling pair must still finish, got {:?}",
+        r2.pairs[1].outcome
+    );
+    assert!(ours.events(o3).contains(&"h1.ics".to_owned()));
+}
+
+#[tokio::test]
+async fn collection_self_403_optional_property_does_not_block_full_listing() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    theirs.state.lock().expect("lock").sync_collection = false;
+    theirs.put(T1, "e1.ics", &ics("e1", "One"));
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    theirs.state.lock().expect("lock").propfind_self_403_opt = true;
+    let plans = engine.plan(&go(true)).await.expect("plan");
+    assert!(
+        plans[0].blocked.is_none(),
+        "403 on optional property of collection itself falsely blocked plan: {:?}",
+        plans[0].blocked
+    );
+    let r = engine.execute(&go(true), &gate).await.expect("execute");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "403 on optional property of collection itself falsely blocked execute: {:?}",
+        r.pairs[0].outcome
+    );
+}
+
+#[tokio::test]
+async fn folded_attendee_property_name_on_server_scheduled_meeting_is_marked_client() {
+    let (ours, theirs) = two_servers_with_tokens().await;
+    let initial = ics("fold1", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:bob@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "fold1.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    let go = |expect_base| run_of(&ours, &theirs, pair, expect_base);
+    engine.execute(&go(false), &gate).await.expect("first");
+    engine.execute(&go(true), &gate).await.expect("settle");
+
+    // Outside adds a new guest with a valid RFC 5545 fold splitting the property name.
+    let edited = ics("fold1", "Board").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:bob@guest.example\r\n\
+         ATTEN\r\n DEE:mailto:new@example.org\r\n\
+         END:VEVENT",
+    );
+    theirs.put(T1, "fold1.ics", &edited);
+
+    let r = engine.execute(&go(true), &gate).await.expect("execute");
+    assert!(matches!(r.pairs[0].outcome, Outcome::Done));
+    assert!(
+        r.pairs[0].done.iter().all(|d| d.error.is_none()),
+        "unexpected error: {:?}",
+        r.pairs[0].done
+    );
+    let stored = ours.state.lock().expect("lock").cals[0].1.items["fold1.ics"]
+        .1
+        .clone();
+    for line in stored.split("\r\n") {
+        assert!(line.len() <= 75, "line exceeds 75 octets: {line:?}");
+    }
+    let flat = stored.replace("\r\n ", "");
+    assert!(
+        flat.contains("ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:new@example.org"),
+        "folded ATTENDEE was missed and left unmarked: {flat}"
+    );
+    assert!(
+        !flat.contains("ORGANIZER;SCHEDULE-AGENT=CLIENT"),
+        "ORGANIZER must remain server-scheduled: {flat}"
+    );
+}
+
+#[tokio::test]
+async fn refused_edit_with_parentheses_in_uid_is_recorded_as_held_error() {
+    let (ours, theirs) = two_servers_with_markers().await;
+    let uid = "work(1)@example.org";
+    let initial = ics(uid, "Parens meeting").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:carol@guest.example\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    ours.put(O1, "parens.ics", &initial);
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let gate = Open(Arc::new(AtomicBool::new(false)));
+    let pair = PairId::mint().expect("id");
+    settle(&engine, &gate, &ours, &theirs, pair).await;
+
+    let without_carol = ics(uid, "Parens meeting").replace(
+        "END:VEVENT",
+        "ORGANIZER:mailto:alice@example.org\r\n\
+         ATTENDEE:mailto:dave@guest.example\r\n\
+         END:VEVENT",
+    );
+    theirs.put(T1, "parens.ics", &without_carol);
+    let r = engine
+        .execute(&run_of(&ours, &theirs, pair, true), &gate)
+        .await
+        .expect("execute");
+    assert!(
+        matches!(r.pairs[0].outcome, Outcome::Done),
+        "expected Done with held item error, got {:?}",
+        r.pairs[0].outcome
+    );
+    assert!(
+        r.pairs[0]
+            .done
+            .iter()
+            .any(|d| d.planned.uid == uid && d.error.is_some() && d.held),
+        "refused edit for UID with parentheses was not recorded as a held error: {:?}",
+        r.pairs[0].done
+    );
+}
+
+#[tokio::test]
+async fn preview_leaves_out_unreadable_provider_calendar_even_when_ours_does_not_exist_yet() {
+    let o2 = "/dav/cal/o2/";
+    let t2 = "/dav/cal/t2/";
+    let ours = serve(&[(O1, "O1")]).await;
+    let theirs = serve(&[(T1, "T1"), (t2, "T2")]).await;
+    theirs.put(T1, "e1.ics", &ics("e1", "Healthy"));
+    theirs
+        .state
+        .lock()
+        .expect("lock")
+        .fail_propfind_cals
+        .push(t2.into());
+    let dir = tempfile::tempdir().expect("status dir");
+    let engine = VEngine::new(dir.path());
+    let p1 = PairId::mint().expect("p1");
+    let p2 = PairId::mint().expect("p2");
+    let ep = Endpoints {
+        ours: ours.access(Start::Home, HOME),
+        theirs: theirs.access(Start::Home, HOME),
+    };
+    let run = Run {
+        connection: ConnectionId::mint().expect("conn"),
+        endpoints: ep.clone(),
+        pairs: vec![
+            PairRun {
+                pair: p1,
+                ours_href: O1.into(),
+                ours_name: "o1".into(),
+                theirs_href: T1.into(),
+                expect_base: false,
+            },
+            PairRun {
+                pair: p2,
+                ours_href: o2.into(),
+                ours_name: "o2".into(),
+                theirs_href: t2.into(),
+                expect_base: false,
+            },
+        ],
+        winner: Winner::Ours,
+        allow_empty: true,
+        limit: None,
+    };
+    let plans = engine
+        .plan(&run)
+        .await
+        .expect("unreadable provider calendar must not abort preview for healthy calendar");
+    assert_eq!(plans.len(), 2);
+    assert!(plans[0].blocked.is_none(), "{:?}", plans[0].blocked);
+    assert_eq!(plans[0].ops.len(), 1);
+    assert_eq!(plans[0].ops[0].uid, "e1");
+    assert!(
+        matches!(plans[1].blocked, Some(calg::engine::Block::Failed(_))),
+        "expected Failed block on unreadable calendar, got {:?}",
+        plans[1].blocked
+    );
+
+    // Auth refusal (401) must still fail the whole preview with Fault::Login.
+    {
+        let mut st = theirs.state.lock().expect("lock");
+        st.fail_propfind_cals.clear();
+        st.unauth_propfind_cals.push(t2.into());
+    }
+    let err = engine
+        .plan(&run)
+        .await
+        .expect_err("401 must still fail preview");
+    assert_eq!(err.fault, calg::engine::Fault::Login, "{err:?}");
 }

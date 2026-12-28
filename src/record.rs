@@ -688,6 +688,61 @@ impl Record {
         Ok(())
     }
 
+    /// Updates a calendar row whose URL spelling changed (trailing slash or percent escapes) in place.
+    pub async fn update_calendar_spelling(
+        &self,
+        id: &CalendarId,
+        url: &str,
+        name: &str,
+        kind: &str,
+        created: bool,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        match c
+            .execute(
+                "UPDATE calendar SET url = $2, name = $3, kind = $4, created = created OR $5, seen = true WHERE id = $1",
+                &[&pid(*id), &url, &name, &kind, &created],
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Older records may already hold two rows with different spellings of the same normalized URL.
+            Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => {
+                c.execute(
+                    "UPDATE calendar SET name = $2, kind = $3, created = created OR $4, seen = true WHERE id = $1",
+                    &[&pid(*id), &name, &kind, &created],
+                )
+                .await
+                .map_err(db_err)?;
+                Ok(())
+            }
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
+    /// Updates a pair's provider calendar href spelling and display name when rediscovery spells the same
+    /// normalized address differently.
+    pub async fn update_pair_theirs_spelling(
+        &self,
+        id: &PairId,
+        theirs: &str,
+        theirs_name: &str,
+    ) -> Res<()> {
+        let c = self.client().await?;
+        match c
+            .execute(
+                "UPDATE pair SET theirs = $2, theirs_name = $3 WHERE id = $1",
+                &[&pid(*id), &theirs, &theirs_name],
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Another row already holds that exact spelling; leave the pair row untouched.
+            Err(e) if e.code() == Some(&SqlState::UNIQUE_VIOLATION) => Ok(()),
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
     // ---- connections --------------------------------------------------------------------------
 
     pub async fn connection(&self, id: &ConnectionId) -> Res<ConnRow> {

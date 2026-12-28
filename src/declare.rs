@@ -140,6 +140,7 @@ pub async fn reconcile(
     let person = conn.person;
 
     // ours: every calendar our server holds that holds events
+    let existing_ours = rec.our_calendars(&person).await?;
     for c in &seen.ours {
         // the server may spell an @ as %40 or not; the home is built by us, the hrefs come from the server
         let kind = if in_home(&c.href, home) {
@@ -147,20 +148,57 @@ pub async fn reconcile(
         } else {
             "shared"
         };
-        rec.add_our_calendar(&person, &c.name, &c.href, kind, true)
-            .await?;
+        if let Some(prev) = existing_ours
+            .iter()
+            .find(|o| norm_href(&o.url) == norm_href(&c.href))
+        {
+            if prev.url != c.href || prev.name != c.name || prev.kind != kind || !prev.created {
+                rec.update_calendar_spelling(&prev.id, &c.href, &c.name, kind, true)
+                    .await?;
+            }
+        } else {
+            rec.add_our_calendar(&person, &c.name, &c.href, kind, true)
+                .await?;
+        }
     }
     // theirs: what the provider holds now
+    let existing_theirs = rec.theirs_calendars(&conn.id).await?;
     let mut urls = Vec::new();
     for t in &seen.theirs {
-        rec.upsert_theirs(&person, &conn.id, &t.href, &t.name)
-            .await?;
+        if let Some(prev) = existing_theirs
+            .iter()
+            .find(|o| norm_href(&o.url) == norm_href(&t.href))
+        {
+            if prev.url != t.href || prev.name != t.name || !prev.seen {
+                rec.update_calendar_spelling(&prev.id, &t.href, &t.name, &prev.kind, prev.created)
+                    .await?;
+            }
+        } else {
+            rec.upsert_theirs(&person, &conn.id, &t.href, &t.name)
+                .await?;
+        }
         urls.push(t.href.clone());
     }
     rec.set_theirs_seen(&conn.id, &urls).await?;
 
     let mut ours = rec.our_calendars(&person).await?;
     let mut pairs = rec.pairs_of(&conn.id).await?;
+    let mut carried = false;
+    for p in &pairs {
+        if let Some(t) = seen
+            .theirs
+            .iter()
+            .find(|t| norm_href(&t.href) == norm_href(&p.theirs.value))
+            && (p.theirs.value != t.href || p.theirs_name != t.name)
+        {
+            rec.update_pair_theirs_spelling(&p.id, &t.href, &t.name)
+                .await?;
+            carried = true;
+        }
+    }
+    if carried {
+        pairs = rec.pairs_of(&conn.id).await?;
+    }
 
     // vanished: the calendar of theirs is gone (nothing is deleted anywhere)
     let norm_urls: Vec<String> = urls.iter().map(|u| norm_href(u)).collect();

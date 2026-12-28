@@ -824,6 +824,9 @@ impl calg::engine::Gate for Hooked<'_> {
     fn finish(&self, pair: Option<PairId>) {
         self.gate.finish(pair);
     }
+    fn defers_marks(&self) -> bool {
+        self.gate.defers_marks()
+    }
     fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
         let decision = self.gate.decide(plan);
         let armed = self.engine.pair.lock().expect("lock").take();
@@ -1703,6 +1706,9 @@ impl calg::engine::Gate for UntickOnPairGate<'_> {
     fn finish(&self, pair: Option<PairId>) {
         self.gate.finish(pair);
     }
+    fn defers_marks(&self) -> bool {
+        self.gate.defers_marks()
+    }
     fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
         if plan.pair == Some(self.engine.trigger_pair)
             && self
@@ -2045,4 +2051,419 @@ async fn timer_survives_a_transient_database_error() {
     }
     w.svc.shutdown();
     assert!(resumed, "timer permanently exited on transient DB error");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_a_timer_run_is_caught_logged_shown_and_other_pairs_go_on() {
+    #[derive(Clone)]
+    struct PanicOnce {
+        inner: Arc<Scripted>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl calg::engine::Engine for PanicOnce {
+        async fn discover(
+            &self,
+            e: &calg::engine::Endpoints,
+        ) -> Result<calg::engine::Discovered, EngineError> {
+            self.inner.discover(e).await
+        }
+        async fn plan(
+            &self,
+            run: &calg::engine::Run,
+        ) -> Result<Vec<calg::engine::PairPlan>, EngineError> {
+            self.inner.plan(run).await
+        }
+        async fn execute(
+            &self,
+            run: &calg::engine::Run,
+            gate: &dyn calg::engine::Gate,
+        ) -> Result<calg::engine::Report, EngineError> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                panic!("boom inside engine execute");
+            }
+            self.inner.execute(run, gate).await
+        }
+    }
+
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_timer_panic_caught").await;
+    let inner = Arc::new(Scripted::default());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let eng = PanicOnce {
+        inner: inner.clone(),
+        armed: armed.clone(),
+    };
+    let svc = Service::new(
+        rec.clone(),
+        eng,
+        NoServers,
+        Settings {
+            interval: Duration::from_millis(60),
+            timers: true,
+            ..Settings::default()
+        },
+    );
+    let person = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&person, "work", "/cal/alice/work/", "own", true)
+        .await
+        .expect("cal");
+    let conn = svc
+        .propose(
+            &cx("tp1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![Candidate {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/t/work/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let pair = rec.pairs_of(&conn.id).await.expect("pairs")[0].id;
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    svc.execute_preview(&cx("tp2"), None, &prev.id, Some(calg::engine::Winner::Ours))
+        .await
+        .expect("execute");
+
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    svc.start().await.expect("start");
+    let mut saw_error = false;
+    for _ in 0..40 {
+        let c = rec.connection(&conn.id).await.expect("conn");
+        if c.last_error.is_some() {
+            saw_error = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_error, "panic in timer run did not record last_error");
+    let acts = rec
+        .activity_after(&person, 0, 100, false)
+        .await
+        .expect("acts");
+    assert!(
+        acts.iter()
+            .any(|a| a.connection == conn.id && a.kind == Kind::Error && !a.ok),
+        "panic did not produce an error activity row: {acts:?}"
+    );
+
+    // Timer must still be alive: seed an event and kick it.
+    inner.seed(
+        &conn.id,
+        vec![op(pair, "after_panic", Flow::In, Op::Add, "After panic")],
+    );
+    svc.kick(&conn.id);
+    let mut recovered = false;
+    for _ in 0..40 {
+        let acts = rec
+            .activity_after(&person, 0, 100, false)
+            .await
+            .expect("acts");
+        if acts.iter().any(|a| a.uid == "after_panic" && a.ok) {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    svc.shutdown();
+    assert!(recovered, "timer died after panic and did not run again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_edit_does_not_save_markers_until_activity_is_recorded() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, StatusCode, Uri, header},
+        response::{IntoResponse, Response},
+        routing::any,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct DavState {
+        cal: String,
+        items: BTreeMap<String, (String, String)>,
+        etags: u64,
+        rev: u64,
+        log: Vec<String>,
+    }
+
+    async fn dav_handle(
+        State(state): State<Arc<Mutex<DavState>>>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let path = uri.path().to_owned();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let depth = headers
+            .get("depth")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("0")
+            .to_owned();
+        let mut st = state.lock().expect("lock");
+        st.log.push(format!("{method} {path}"));
+        let xml = |r: &str| {
+            (
+                StatusCode::MULTI_STATUS,
+                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                format!(
+                    "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:CS=\"http://calendarserver.org/ns/\">{r}</D:multistatus>"
+                ),
+            )
+                .into_response()
+        };
+        if method == Method::OPTIONS {
+            return ([("DAV", "1, 2, calendar-access")], "").into_response();
+        }
+        let cal = st.cal.clone();
+        let home = "/dav/cal/";
+        if method.as_str() == "PROPFIND" && path.trim_end_matches('/') == home.trim_end_matches('/')
+        {
+            return xml(&format!(
+                "<D:response><D:href>{cal}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname><CS:getctag>ctag-{}</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                st.rev
+            ));
+        }
+        let file = path
+            .strip_prefix(&cal)
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_owned();
+        match method.as_str() {
+            "PROPFIND" if file.is_empty() && depth == "0" => xml(&format!(
+                "<D:response><D:href>{cal}</D:href><D:propstat><D:prop><C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            )),
+            "PROPFIND" if file.is_empty() => {
+                let mut r = String::new();
+                for (name, (etag, _)) in &st.items {
+                    r.push_str(&format!(
+                        "<D:response><D:href>{cal}{name}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><D:getcontenttype>text/calendar</D:getcontenttype><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+                    ));
+                }
+                xml(&r)
+            }
+            "REPORT" => {
+                let mut r = String::new();
+                for h in body
+                    .split("<D:href>")
+                    .skip(1)
+                    .filter_map(|s| s.split_once("</D:href>").map(|(h, _)| h))
+                {
+                    let name = h.rsplit('/').next().unwrap_or("");
+                    if let Some((etag, text)) = st.items.get(name) {
+                        r.push_str(&format!(
+                            "<D:response><D:href>{h}</D:href><D:propstat><D:prop><D:getetag>{etag}</D:getetag><C:calendar-data>{}</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                            text.replace('&', "&amp;")
+                        ));
+                    }
+                }
+                xml(&r)
+            }
+            "PUT" => {
+                st.etags += 1;
+                st.rev += 1;
+                let etag = format!("\"e{}\"", st.etags);
+                let created = !st.items.contains_key(&file);
+                st.items.insert(
+                    file,
+                    (
+                        etag.clone(),
+                        body.replace("\r\n", "\n").replace('\n', "\r\n"),
+                    ),
+                );
+                (
+                    if created {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::NO_CONTENT
+                    },
+                    [(header::ETAG, etag)],
+                    "",
+                )
+                    .into_response()
+            }
+            "GET" => match st.items.get(&file) {
+                Some((etag, text)) => (
+                    StatusCode::OK,
+                    [
+                        (header::ETAG, etag.as_str()),
+                        (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+                    ],
+                    text.clone(),
+                )
+                    .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    }
+
+    async fn serve_dav(cal: &str) -> (String, Arc<Mutex<DavState>>) {
+        let st = Arc::new(Mutex::new(DavState {
+            cal: cal.into(),
+            ..DavState::default()
+        }));
+        let app = Router::new()
+            .route("/", any(dav_handle))
+            .route("/{*p}", any(dav_handle))
+            .with_state(st.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", l.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (base, st)
+    }
+
+    struct TwoDavWiring {
+        ours_base: String,
+        theirs_base: String,
+    }
+    impl Wiring for TwoDavWiring {
+        async fn endpoints(
+            &self,
+            _: &str,
+            _: &calg::record::ConnRow,
+        ) -> Result<calg::engine::Endpoints, calg::service::EndpointError> {
+            use calg::engine::{Access, Secret, Start};
+            Ok(calg::engine::Endpoints {
+                ours: Access {
+                    url: format!("{}/dav/cal/", self.ours_base),
+                    start: Start::Home,
+                    user: "u".into(),
+                    secret: Secret::new("p"),
+                    bearer: None,
+                },
+                theirs: Access {
+                    url: format!("{}/dav/cal/", self.theirs_base),
+                    start: Start::Home,
+                    user: "u".into(),
+                    secret: Secret::new("p"),
+                    bearer: None,
+                },
+            })
+        }
+        fn home(&self, _: &str) -> String {
+            "/dav/cal/".into()
+        }
+    }
+
+    let (ours_base, ours_st) = serve_dav("/dav/cal/o1/").await;
+    let (theirs_base, theirs_st) = serve_dav("/dav/cal/t1/").await;
+    let initial = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:m1\r\nSUMMARY:Board\r\nDTSTART:20270105T090000Z\r\nDTEND:20270105T100000Z\r\nORGANIZER:mailto:alice@example.org\r\nATTENDEE:mailto:carol@guest.example\r\nATTENDEE:mailto:dave@guest.example\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    {
+        let mut st = ours_st.lock().expect("lock");
+        st.etags += 1;
+        st.rev += 1;
+        st.items
+            .insert("m1.ics".into(), ("\"e1\"".into(), initial.into()));
+    }
+
+    let pg = pg::Pg::start();
+    let rec = pg.record("svc_refused_marks_after_activity").await;
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = calg::vengine::VEngine::new(dir.path());
+    let wiring = TwoDavWiring {
+        ours_base,
+        theirs_base,
+    };
+    let svc = Service::new(rec.clone(), engine, wiring, quiet());
+    let person = rec.person("alice").await.expect("person");
+    let cal = rec
+        .add_our_calendar(&person, "work", "/dav/cal/o1/", "own", true)
+        .await
+        .expect("cal");
+    let conn = svc
+        .propose(
+            &cx("rm1"),
+            &person,
+            Provider::Caldav,
+            "alice",
+            None,
+            vec![Candidate {
+                ours: cal.id,
+                theirs: External::new("caldav", "calendar", "/dav/cal/t1/").expect("ext"),
+            }],
+        )
+        .await
+        .expect("propose");
+    let prev = svc
+        .confirm_view(None, &conn.id, Intent::Confirm, None)
+        .await
+        .expect("confirm");
+    svc.execute_preview(&cx("rm2"), None, &prev.id, Some(calg::engine::Winner::Ours))
+        .await
+        .expect("execute");
+    // Settle markers.
+    svc.run_now(&cx("rm3"), &conn.id).await.expect("settle");
+
+    // Outside removes a guest: refused edit is the sole operation.
+    let without_carol = initial.replace("ATTENDEE:mailto:carol@guest.example\r\n", "");
+    {
+        let mut st = theirs_st.lock().expect("lock");
+        st.etags += 1;
+        st.rev += 1;
+        let etag = format!("\"e{}\"", st.etags);
+        st.items.insert("m1.ics".into(), (etag, without_carol));
+    }
+
+    // Simulate a DB failure right before the held-event activity insert.
+    let c = rec.client().await.expect("client");
+    c.batch_execute(
+        "CREATE FUNCTION fail_error_act() RETURNS trigger AS $$ \
+         BEGIN \
+           IF NEW.op = 'error' THEN RAISE EXCEPTION 'simulated db failure'; END IF; \
+           RETURN NEW; \
+         END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_error_act_trg BEFORE INSERT ON activity \
+         FOR EACH ROW EXECUTE FUNCTION fail_error_act();",
+    )
+    .await
+    .expect("trigger");
+
+    let first_err = svc.run_now(&cx("rm4"), &conn.id).await;
+    assert!(
+        first_err.is_err(),
+        "expected DB trigger failure during activity insert"
+    );
+
+    // Drop the trigger and re-run without either calendar changing.
+    c.batch_execute("DROP TRIGGER fail_error_act_trg ON activity; DROP FUNCTION fail_error_act();")
+        .await
+        .expect("drop trigger");
+    svc.run_now(&cx("rm5"), &conn.id).await.expect("retry run");
+    let held = rec.open_held_events(&person).await.expect("held");
+    assert_eq!(
+        held.len(),
+        1,
+        "markers were saved before activity insert, so refused edit was lost: {held:?}"
+    );
+    assert_eq!(held[0].uid, "m1");
+
+    // Third run: now that activity IS recorded, quiet run skips with only the home PROPFINDs.
+    ours_st.lock().expect("lock").log.clear();
+    theirs_st.lock().expect("lock").log.clear();
+    svc.run_now(&cx("rm6"), &conn.id).await.expect("quiet run");
+    assert_eq!(
+        ours_st.lock().expect("lock").log,
+        ["PROPFIND /dav/cal/"],
+        "quiet run after recording held event should skip"
+    );
+    assert_eq!(
+        theirs_st.lock().expect("lock").log,
+        ["PROPFIND /dav/cal/"],
+        "quiet run after recording held event should skip"
+    );
+    assert_eq!(rec.open_held_events(&person).await.expect("held").len(), 1);
 }

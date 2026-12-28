@@ -42,7 +42,10 @@ use crate::dav::Tap;
 const PARAM: &str = "SCHEDULE-AGENT";
 
 /// Unfolds one logical content line: the physical lines joined, the folding removed.
-fn unfold(physical: &[&str]) -> String {
+fn unfold<'a>(physical: &[&'a str]) -> Cow<'a, str> {
+    if physical.len() == 1 {
+        return Cow::Borrowed(physical[0]);
+    }
     let mut s = String::new();
     for (i, l) in physical.iter().enumerate() {
         if i == 0 {
@@ -51,7 +54,22 @@ fn unfold(physical: &[&str]) -> String {
             s.push_str(&l[1..]);
         }
     }
-    s
+    Cow::Owned(s)
+}
+
+/// Whether an unfolded logical line starts with the given property name followed by `;` or `:`.
+fn has_prop(line: &str, name: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > name.len()
+        && b[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+        && matches!(b[name.len()], b';' | b':')
+}
+
+/// Whether an unfolded logical line is `BEGIN:<comp>` or `END:<comp>` (case-insensitive).
+fn is_comp(line: &str, kw: &str, comp: &str) -> bool {
+    split_line(line).is_some_and(|(head, val)| {
+        head.eq_ignore_ascii_case(kw) && val.trim().eq_ignore_ascii_case(comp)
+    })
 }
 
 /// Splits `NAME;p1=v;p2="a;b":value` at the first colon outside double quotes.
@@ -147,6 +165,23 @@ fn server_scheduled(ics: &str) -> bool {
 
 /// The phrase carried by every error where a meeting scheduled by our server was held to avoid sending mail.
 pub const NO_CANCEL_MAIL: &str = "was not written so no cancellation mail is sent";
+
+/// Typed error returned by `Mailsafe::update_item` when a server-scheduled meeting edit is refused to avoid
+/// sending cancellation mail. Matching on this error lets the engine identify the refused UID without parsing
+/// formatted error text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedEdit {
+    pub uid: String,
+    pub message: &'static str,
+}
+
+impl std::fmt::Display for RefusedEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for RefusedEdit {}
 
 /// Whether an item error message is a server-scheduled meeting edit held to avoid sending cancellation mail.
 pub fn is_held_event(msg: &str) -> bool {
@@ -458,21 +493,20 @@ fn parse_vtimezones(ics: &str) -> BTreeMap<String, TzInfo> {
         while j < lines.len() && lines[j].starts_with([' ', '\t']) {
             j += 1;
         }
-        let first = lines[i];
-        let upper = first.get(..20).unwrap_or(first).to_ascii_uppercase();
-        if upper.starts_with("BEGIN:VTIMEZONE") {
+        let full = unfold(&lines[i..j]);
+        if is_comp(&full, "BEGIN", "VTIMEZONE") {
             in_tz = true;
             tzid.clear();
             info = TzInfo::default();
             rule = None;
-        } else if upper.starts_with("END:VTIMEZONE") {
+        } else if is_comp(&full, "END", "VTIMEZONE") {
             if in_tz && !tzid.is_empty() {
                 tzs.insert(tzid.to_ascii_lowercase(), std::mem::take(&mut info));
             }
             in_tz = false;
             rule = None;
         } else if in_tz {
-            if upper.starts_with("BEGIN:STANDARD") || upper.starts_with("BEGIN:DAYLIGHT") {
+            if is_comp(&full, "BEGIN", "STANDARD") || is_comp(&full, "BEGIN", "DAYLIGHT") {
                 rule = Some(TzRule {
                     dtstart_local: 0,
                     offset_from: 0,
@@ -484,12 +518,11 @@ fn parse_vtimezones(ics: &str) -> BTreeMap<String, TzInfo> {
                     until_utc: None,
                     rdates_local: Vec::new(),
                 });
-            } else if upper.starts_with("END:STANDARD") || upper.starts_with("END:DAYLIGHT") {
+            } else if is_comp(&full, "END", "STANDARD") || is_comp(&full, "END", "DAYLIGHT") {
                 if let Some(r) = rule.take() {
                     info.rules.push(r);
                 }
             } else if let Some(r) = rule.as_mut() {
-                let full = unfold(&lines[i..j]);
                 if let Some((head, val)) = split_line(&full) {
                     let name = head.split(';').next().unwrap_or(head).to_ascii_uppercase();
                     match name.as_str() {
@@ -556,11 +589,10 @@ fn parse_vtimezones(ics: &str) -> BTreeMap<String, TzInfo> {
                         _ => {}
                     }
                 }
-            } else if upper.starts_with("TZID:") {
-                let full = unfold(&lines[i..j]);
-                if let Some((_, val)) = split_line(&full) {
-                    tzid = val.trim().to_owned();
-                }
+            } else if has_prop(&full, "TZID")
+                && let Some((_, val)) = split_line(&full)
+            {
+                tzid = val.trim().to_owned();
             }
         }
         i = j;
@@ -634,43 +666,35 @@ fn event_people(ics: &str, other: &str) -> BTreeMap<RecurrenceKey, EventPeople> 
         while j < lines.len() && lines[j].starts_with([' ', '\t']) {
             j += 1;
         }
-        let first = lines[i];
-        let upper = first.get(..16).unwrap_or(first).to_ascii_uppercase();
-        if upper.starts_with("BEGIN:VEVENT") {
+        let full = unfold(&lines[i..j]);
+        if is_comp(&full, "BEGIN", "VEVENT") {
             current = Some((RecurrenceKey::Master, EventPeople::default()));
             alarm = 0;
-        } else if upper.starts_with("END:VEVENT") {
+        } else if is_comp(&full, "END", "VEVENT") {
             if let Some((key, people)) = current.take() {
                 events.insert(key, people);
             }
             alarm = 0;
         } else if let Some((rec_id, people)) = current.as_mut() {
-            if upper.starts_with("BEGIN:VALARM") {
+            if is_comp(&full, "BEGIN", "VALARM") {
                 alarm += 1;
-            } else if upper.starts_with("END:VALARM") {
+            } else if is_comp(&full, "END", "VALARM") {
                 alarm = alarm.saturating_sub(1);
             } else if alarm == 0 {
-                let named = |n: &str| {
-                    upper.starts_with(n)
-                        && matches!(upper.as_bytes().get(n.len()), Some(b';' | b':'))
-                };
-                if named("RECURRENCE-ID") {
-                    let full = unfold(&lines[i..j]);
+                if has_prop(&full, "RECURRENCE-ID") {
                     *rec_id = recurrence_key(&full, &tzs);
-                } else if named("ORGANIZER") {
-                    let full = unfold(&lines[i..j]);
-                    if let Some((_, v)) = split_line(&full) {
-                        let addr = v.trim().to_ascii_lowercase();
-                        if rewrite(&full).is_some() {
-                            people.server_organizers.insert(addr.clone());
-                        }
-                        people.organizers.insert(addr);
+                } else if has_prop(&full, "ORGANIZER")
+                    && let Some((_, v)) = split_line(&full)
+                {
+                    let addr = v.trim().to_ascii_lowercase();
+                    if rewrite(&full).is_some() {
+                        people.server_organizers.insert(addr.clone());
                     }
-                } else if named("ATTENDEE") {
-                    let full = unfold(&lines[i..j]);
-                    if let Some((_, v)) = split_line(&full) {
-                        people.attendees.insert(v.trim().to_ascii_lowercase());
-                    }
+                    people.organizers.insert(addr);
+                } else if has_prop(&full, "ATTENDEE")
+                    && let Some((_, v)) = split_line(&full)
+                {
+                    people.attendees.insert(v.trim().to_ascii_lowercase());
                 }
             }
         }
@@ -786,22 +810,15 @@ fn map_people(ics: &str, mut change: impl FnMut(bool, &str) -> Option<String>) -
         while j < lines.len() && lines[j].starts_with([' ', '\t']) {
             j += 1;
         }
-        let first = lines[i];
-        let upper = first.get(..16).unwrap_or(first).to_ascii_uppercase();
-        if upper.starts_with("BEGIN:VALARM") {
+        let full = unfold(&lines[i..j]);
+        if is_comp(&full, "BEGIN", "VALARM") {
             alarm += 1;
-        } else if upper.starts_with("END:VALARM") {
+        } else if is_comp(&full, "END", "VALARM") {
             alarm = alarm.saturating_sub(1);
         }
-        let named = |n: &str| {
-            upper.starts_with(n) && matches!(upper.as_bytes().get(n.len()), Some(b';' | b':'))
-        };
-        let organizer = named("ORGANIZER");
-        let target = alarm == 0 && (organizer || named("ATTENDEE"));
-        match target
-            .then(|| change(organizer, &unfold(&lines[i..j])))
-            .flatten()
-        {
+        let organizer = has_prop(&full, "ORGANIZER");
+        let target = alarm == 0 && (organizer || has_prop(&full, "ATTENDEE"));
+        match target.then(|| change(organizer, &full)).flatten() {
             Some(new) => {
                 changed = true;
                 fold(&new, eol, &mut out);
@@ -968,7 +985,10 @@ impl Storage for Mailsafe {
         if self.ours
             && let Err(msg) = check_server_scheduled_edit(stored.as_str(), item.as_str())
         {
-            return Err(ErrorKind::InvalidData.error(msg));
+            return Err(ErrorKind::InvalidData.error(RefusedEdit {
+                uid: item.ident(),
+                message: msg,
+            }));
         }
         if server_scheduled(stored.as_str())
             && let Cow::Owned(s) = organizer_scheduled_by_server(item.as_str())
@@ -1162,5 +1182,30 @@ END:VTIMEZONE\r\n";
                 "{id_a} -> {id_b}"
             );
         }
+    }
+
+    #[test]
+    fn folds_splitting_property_names_and_component_headers_are_unfolded_first() {
+        let folded = ics("ORGA\r\n NIZER:mailto:alice@example.org\r\n\
+             ATTEN\r\n DEE:mailto:new@example.org\r\n\
+             BEGIN:VA\r\n LARM\r\nACTION:EMAIL\r\nATTEN\r\n DEE:mailto:alarm@example.org\r\nEND:VA\r\n LARM\r\n");
+        let out = schedule_agent_client(&folded).into_owned();
+        for l in out.split("\r\n") {
+            assert!(l.len() <= 75, "folded to 75 octets: {l:?}");
+        }
+        let flat = out.replace("\r\n ", "");
+        assert!(
+            flat.contains("ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:alice@example.org"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:new@example.org"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("ATTENDEE:mailto:alarm@example.org"),
+            "VALARM attendee must stay untouched even with folded header: {flat}"
+        );
+        assert!(server_scheduled(&folded));
     }
 }

@@ -24,6 +24,8 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 cal = { git = "https://git.corbet.ch/corbet-cal/cal.git", rev = "694f83b6195cfd09a33e9db41f1fa879ae849445" }
 # the engine: vstorage (pimsync's core, EUPL-1.2), pinned exactly (pre-1.0)
 vstorage = { version = "=0.13.2", default-features = false }
+# matches vstorage's sqlite version so changed collection href spellings can be carried over in status files
+sqlite = { version = "0.37", default-features = false }
 async-trait = "0.1"
 futures-util = "0.3"
 http = "1"
