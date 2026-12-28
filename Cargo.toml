@@ -4,7 +4,7 @@ version = "0.3.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Calendar gateway: the sync service of the calendar family (connections, pairs kept the same both ways, preview, stop, traffic) and the Keeper declaration tool"
-license = "LGPL-3.0-or-later"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 repository = "https://forge.corbet.ch/corbet-cal/calg"
 readme = "README.md"
 build = "build.rs"
@@ -21,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # the contract (slot g): nouns, ids, refusals. Pinned to a commit of call's main.
-cal = { git = "https://git.corbet.ch/corbet-cal/cal.git", rev = "694f83b6195cfd09a33e9db41f1fa879ae849445" }
+cal = { git = "https://git.corbet.ch/corbet-cal/cal.git", rev = "d4f184d0223ce34372e82e4928d53f9c91d8157b" }
 # the engine: vstorage (pimsync's core, EUPL-1.2), pinned exactly (pre-1.0)
 vstorage = { version = "=0.13.2", default-features = false }
 # matches vstorage's sqlite version so changed collection href spellings can be carried over in status files

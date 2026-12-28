@@ -66,4 +66,4 @@ The event stream is tested against a fake JMAP server (`tests/push.rs`, `tests/j
 
 `cargo test`: a fake Keeper that mirrors the semantics read from Keeper's source (bearer token, replacing destination list, partial settings patch, writable destinations only) records every request. The tests prove: check writes nothing; apply converges; a second apply writes nothing; only differing declared keys are sent; things made in the web interface survive; a deleted declared rule is restored without losing the interface's rule; the one-way echo guard; unknown names change nothing; real process exit codes 0, 3 and 1; for pairs: both rules of a pair are made and kept, settings land on both calendars, `--only` touches only its pair, a pair that lost one direction is reported and restored, one partner per calendar, a setting declared twice with different values is refused before any write.
 
-Licence: LGPL-3.0-or-later.
+Licence: `LGPL-3.0-only WITH LGPL-3.0-linking-exception`; see `LICENSE`.
