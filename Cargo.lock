@@ -195,7 +195,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "cal"
 version = "0.4.0"
-source = "git+https://git.corbet.ch/corbet-cal/cal.git?rev=694f83b6195cfd09a33e9db41f1fa879ae849445#694f83b6195cfd09a33e9db41f1fa879ae849445"
+source = "git+https://git.corbet.ch/corbet-cal/cal.git?rev=d4f184d0223ce34372e82e4928d53f9c91d8157b#d4f184d0223ce34372e82e4928d53f9c91d8157b"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
