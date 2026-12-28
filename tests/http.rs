@@ -1115,12 +1115,7 @@ async fn a_held_event_is_shown_in_me_and_grid_once_until_resolved() {
         .await
         .expect("confirm");
     w.svc
-        .execute_preview(
-            &cx("he2"),
-            None,
-            &prev.id,
-            Some(calg::engine::Winner::Ours),
-        )
+        .execute_preview(&cx("he2"), None, &prev.id, Some(calg::engine::Winner::Ours))
         .await
         .expect("execute");
 
@@ -1129,12 +1124,17 @@ async fn a_held_event_is_shown_in_me_and_grid_once_until_resolved() {
 
     let msg = "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead";
     w.engine.fail("m1", msg);
-    w.engine
-        .seed(&conn.id, vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")]);
+    w.engine.seed(
+        &conn.id,
+        vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")],
+    );
     w.svc.run_now(&cx("he3"), &conn.id).await.expect("run");
 
     // Failing again updates the same single row.
-    w.engine.seed(&conn.id, vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")]);
+    w.engine.seed(
+        &conn.id,
+        vec![plan(&pair.to_string(), "m1", Flow::In, Op::Change, "Board")],
+    );
     w.svc.run_now(&cx("he4"), &conn.id).await.expect("run2");
 
     let me = call("GET", format!("{}/api/me", w.base), hh.clone(), None)
@@ -1316,7 +1316,8 @@ async fn pair_resume_only_previews_and_resumes_that_one_pair_and_page_texts_matc
         "PreviewDialog.svelte still contains false removals-only explanation"
     );
     assert!(
-        dlg.contains("isFirst") && dlg.contains("Changed on both sides: which version should be kept?"),
+        dlg.contains("isFirst")
+            && dlg.contains("Changed on both sides: which version should be kept?"),
         "PreviewDialog.svelte must distinguish first-time from later conflict winner prompt"
     );
     assert!(

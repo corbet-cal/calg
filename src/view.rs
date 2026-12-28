@@ -62,6 +62,13 @@ impl CalView {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct HeldEventView {
+    pub uid: String,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct PairView {
     pub id: PairId,
     pub connection: ConnectionId,
@@ -73,10 +80,16 @@ pub struct PairView {
     pub why: Option<String>,
     pub reason: Option<String>,
     pub last_run_at: Option<String>,
+    pub held_events: Vec<HeldEventView>,
 }
 
 impl PairView {
-    pub fn of(p: &PairRow, theirs: Option<CalendarId>, last_run: Option<SystemTime>) -> PairView {
+    pub fn of(
+        p: &PairRow,
+        theirs: Option<CalendarId>,
+        last_run: Option<SystemTime>,
+        held_events: Vec<HeldEventView>,
+    ) -> PairView {
         PairView {
             id: p.id,
             connection: p.connection,
@@ -89,6 +102,7 @@ impl PairView {
             why: p.why.clone(),
             reason: p.reason.clone(),
             last_run_at: last_run.map(rfc3339),
+            held_events,
         }
     }
 }
@@ -131,6 +145,8 @@ pub struct PairPreview {
     pub theirs_name: String,
     pub held: bool,
     pub held_reason: Option<String>,
+    pub blocked: bool,
+    pub stopped: bool,
     #[serde(rename = "in")]
     pub inward: Counts,
     #[serde(rename = "out")]
@@ -153,7 +169,13 @@ pub struct PreviewView {
 /// At most this many titles per pair travel in a preview (the counts always say the whole).
 pub const ITEMS_PER_PAIR: usize = 50;
 
-pub fn pair_preview(pair: &PairRow, ops: &[Planned], held_reason: Option<String>) -> PairPreview {
+pub fn pair_preview(
+    pair: &PairRow,
+    ops: &[Planned],
+    held_reason: Option<String>,
+    blocked: bool,
+    stopped: bool,
+) -> PairPreview {
     let mut inward = Counts::default();
     let mut outward = Counts::default();
     let mut items = Vec::new();
@@ -204,6 +226,8 @@ pub fn pair_preview(pair: &PairRow, ops: &[Planned], held_reason: Option<String>
         theirs_name: pair.theirs_name.clone(),
         held: held_reason.is_some(),
         held_reason,
+        blocked,
+        stopped,
         inward,
         outward,
         items,

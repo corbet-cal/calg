@@ -32,6 +32,7 @@ export interface Pair {
   state: PairState;
   why?: string | null;
   reason?: string | null;
+  held_events?: { uid: string; title: string; reason: string }[];
 }
 export interface Me {
   person: string;
@@ -58,6 +59,8 @@ export interface PairPreview {
   theirs_name: string;
   held?: boolean;
   held_reason?: string | null;
+  blocked?: boolean;
+  stopped?: boolean;
   in: Counts;
   out: Counts;
   items?: PreviewItem[];

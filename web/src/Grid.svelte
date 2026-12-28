@@ -54,7 +54,7 @@
             {@const stopped = p?.state === "stopped" && (c.state === "live" || !!p.reason)}
             {@const on = !!p && p.state !== "off" && !stopped}
             {@const theirs = p?.theirs ? byId.get(p.theirs)?.name : null}
-            <td class:off={!on} class:held={p?.state === "held" || stopped}>
+            <td class:off={!on} class:held={p?.state === "held" || stopped || !!p?.held_events?.length}>
               <label>
                 <input
                   type="checkbox"
@@ -79,11 +79,16 @@
               {:else if stopped && p}
                 <div class="warn small">stopped: {p.reason ?? "not running"}</div>
                 {#if c.state === "live"}
-                  <button class="small" onclick={() => preview.open(`/api/connections/${c.id}/resume`)}>Check and switch on again</button>
+                  <button class="small" onclick={() => preview.open(`/api/pairs/${p.id}/resume`)}>Check and switch on again</button>
                 {/if}
                 {#if p.origin !== "declared"}
                   <button class="small" onclick={() => tick(cal, c.id, p, false)}>Switch off</button>
                 {/if}
+              {/if}
+              {#if p?.held_events?.length}
+                {#each p.held_events as he (he.uid)}
+                  <div class="warn small">held event: {he.title} — {he.reason}</div>
+                {/each}
               {/if}
             </td>
           {/each}

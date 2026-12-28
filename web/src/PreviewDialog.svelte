@@ -9,6 +9,8 @@
 
   const p = $derived(app.preview);
   const conn = $derived(app.me?.connections.find((c) => c.id === p?.connection));
+  const isFirst = $derived(!!p?.first_run && (p.intent === "confirm" || !conn?.last_run_at));
+  const hasBlocked = $derived(p?.pairs.some((x) => x.blocked) ?? false);
   const total = (f: (x: PairPreview) => number) => p?.pairs.reduce((n, x) => n + f(x), 0) ?? 0;
   const provider = $derived(nameOfProvider(conn?.provider));
   const heading = $derived(
@@ -41,7 +43,7 @@
   {#if p}
     <h2 id="pv-title">{heading}</h2>
     <p class="muted">Nothing has changed yet. This is what will happen:</p>
-    {#if p.intent === "review"}<p class="muted">A calendar waits here when events would be removed, on our server or on {provider}: more than your limit, or any at all after it was un-ticked and ticked again.</p>{/if}
+    {#if p.intent === "review"}<p class="muted">This calendar is paused and waiting for you. Read the reason and what will happen below before you press Do it.</p>{/if}
     {#if app.stale}<p class="banner">Something changed while you were reading. Please read it again before you press Do it.</p>{/if}
 
     <table class="list">
@@ -51,7 +53,7 @@
           <tr class:held={x.held}>
             <td>
               {x.ours_name} &harr; {x.theirs_name}
-              {#if x.held}<div class="warn">paused: {x.held_reason}</div>{/if}
+              {#if x.held}<div class="warn">{x.stopped ? "stopped:" : "paused:"} {x.held_reason}</div>{/if}
               {#if x.items?.length}
                 <details>
                   <summary>show the events</summary>
@@ -93,7 +95,7 @@
 
     {#if p.first_run}
       <fieldset>
-        <legend>The first time: if the same event looks different on both sides, which one should be kept?</legend>
+        <legend>{isFirst ? "The first time: if the same event looks different on both sides, which one should be kept?" : "Changed on both sides: which version should be kept?"}</legend>
         <label><input type="radio" name="winner" value="ours" bind:group={winner} /> Keep our server's</label>
         <label><input type="radio" name="winner" value="theirs" bind:group={winner} /> Keep {provider}'s</label>
       </fieldset>
@@ -103,7 +105,7 @@
       <button onclick={() => dlg.close()}>Cancel</button>
       <button
         class="primary"
-        disabled={busy || (p.first_run && !winner)}
+        disabled={busy || hasBlocked || (p.first_run && !winner)}
         onclick={run}
       >
         Do it

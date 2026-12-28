@@ -309,6 +309,17 @@ fn error_uid(text: &str) -> Option<&str> {
     Some(&text[i..j])
 }
 
+/// The outcome of an executed batch: a stop wins; a pair-level error is never dropped when other items ran.
+fn batch_outcome(stopped_now: bool, pair_level: Option<String>) -> Outcome {
+    if stopped_now {
+        Outcome::Stopped
+    } else if let Some(text) = pair_level {
+        Outcome::Blocked(Block::Failed(text))
+    } else {
+        Outcome::Done
+    }
+}
+
 // ---- the engine ----------------------------------------------------------------------------------
 
 pub struct VEngine {
@@ -447,6 +458,7 @@ impl VEngine {
         access: &Access,
         stop: Arc<AtomicBool>,
         tap: Arc<Tap>,
+        ours: bool,
     ) -> Result<Side1, EngineError> {
         let url: http::Uri = access
             .url
@@ -495,7 +507,7 @@ impl VEngine {
         let raw: Arc<dyn Storage> = Arc::new(raw);
         // the mail rule: every read and write of an item passes the wrapper (E8)
         Ok(Side1 {
-            store: Mailsafe::wrap(raw.clone(), tap.clone()),
+            store: Mailsafe::wrap(raw.clone(), tap.clone(), ours),
             raw,
             whence: Whence {
                 access: access.clone(),
@@ -508,8 +520,8 @@ impl VEngine {
     async fn sides(&self, ep: &Endpoints, stop: Arc<AtomicBool>) -> Result<Sides, EngineError> {
         let tap = Arc::new(Tap::default());
         let (a, b) = tokio::join!(
-            Self::storage(&ep.ours, stop.clone(), tap.clone()),
-            Self::storage(&ep.theirs, stop.clone(), tap.clone())
+            Self::storage(&ep.ours, stop.clone(), tap.clone(), true),
+            Self::storage(&ep.theirs, stop.clone(), tap.clone(), false)
         );
         let a = a.map_err(|e| EngineError {
             message: format!("our server: {}", e.message),
@@ -748,9 +760,27 @@ impl VEngine {
         winner: Winner,
         create: bool,
         allow_empty: bool,
+        limit: Option<(u32, u32)>,
     ) -> Result<Planned1, EngineError> {
         let path = self.status_path(&pr.pair);
         let existed = path.exists();
+        if create && pr.expect_base && !existed {
+            let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone(), true);
+            let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone(), false);
+            return Ok(Planned1 {
+                a,
+                b,
+                plan: PairPlan {
+                    pair: Some(pr.pair),
+                    base_missing: true,
+                    blocked: Some(Block::BaseMissing),
+                    ..PairPlan::default()
+                },
+                batch: None,
+                lost: HashMap::new(),
+                status: None,
+            });
+        }
         let status = if create {
             Some(Arc::new(StatusDatabase::open_or_create(&path).map_err(
                 |e| EngineError::other(format!("the record of what was already copied: {e}")),
@@ -763,8 +793,8 @@ impl VEngine {
                 .map(Arc::new)
         };
         // each side knows only this pair's calendar when the library asks it to discover (see `Mailsafe`)
-        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone());
-        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone());
+        let a = Mailsafe::pinned(sides.raw_a.clone(), ours_href, sides.tap.clone(), true);
+        let b = Mailsafe::pinned(sides.raw_b.clone(), theirs_href, sides.tap.clone(), false);
         let pair = Self::storage_pair(
             a.clone(),
             b.clone(),
@@ -813,33 +843,47 @@ impl VEngine {
                 kept = Some(batch);
             }
         }
-        if plan
+        let in_removals = plan
             .ops
             .iter()
-            .any(|o| o.op == Op::Remove && o.flow == Flow::In)
-        {
+            .filter(|o| o.op == Op::Remove && o.flow == Flow::In)
+            .count() as u32;
+        if limit.is_some_and(|l| crate::engine::needs_count(in_removals, l)) {
             let before = sides.tap.listing_errors_len();
-            plan.our_items = sides
-                .a
-                .list_items(ours_href)
-                .await
-                .ok()
-                .filter(|_| sides.tap.listing_error_since(before).is_none())
-                .map(|v| v.len());
+            match sides.a.list_items(ours_href).await {
+                Ok(v) if sides.tap.listing_error_since(before).is_none() => {
+                    plan.our_items = Some(v.len());
+                }
+                Ok(_) => plan.our_items = None,
+                Err(e) => {
+                    let ee = err("counting events", &e, &sides.tap);
+                    if ee.fault.refused() {
+                        return Err(ee);
+                    }
+                    plan.our_items = None;
+                }
+            }
         }
-        if plan
+        let out_removals = plan
             .ops
             .iter()
-            .any(|o| o.op == Op::Remove && o.flow == Flow::Out)
-        {
+            .filter(|o| o.op == Op::Remove && o.flow == Flow::Out)
+            .count() as u32;
+        if limit.is_some_and(|l| crate::engine::needs_count(out_removals, l)) {
             let before = sides.tap.listing_errors_len();
-            plan.their_items = sides
-                .b
-                .list_items(theirs_href)
-                .await
-                .ok()
-                .filter(|_| sides.tap.listing_error_since(before).is_none())
-                .map(|v| v.len());
+            match sides.b.list_items(theirs_href).await {
+                Ok(v) if sides.tap.listing_error_since(before).is_none() => {
+                    plan.their_items = Some(v.len());
+                }
+                Ok(_) => plan.their_items = None,
+                Err(e) => {
+                    let ee = err("counting events", &e, &sides.tap);
+                    if ee.fault.refused() {
+                        return Err(ee);
+                    }
+                    plan.their_items = None;
+                }
+            }
         }
         Ok(Planned1 {
             a,
@@ -970,6 +1014,7 @@ impl Engine for VEngine {
                         run.winner,
                         false,
                         run.allow_empty,
+                        run.limit,
                     )
                     .await
                 {
@@ -1025,25 +1070,51 @@ impl Engine for VEngine {
 
     async fn execute(&self, run: &Run, gate: &dyn Gate) -> Result<Report, EngineError> {
         let stop = gate.stop_flag();
-        let sides = self.sides(&run.endpoints, stop.clone()).await?;
+        let stopped_report = || Report {
+            pairs: run
+                .pairs
+                .iter()
+                .map(|pr| PairReport {
+                    plan: PairPlan {
+                        pair: Some(pr.pair),
+                        ..PairPlan::default()
+                    },
+                    outcome: Outcome::Stopped,
+                    done: Vec::new(),
+                    skipped: false,
+                })
+                .collect(),
+            backoff: None,
+            requests: 0,
+        };
+        let sides = match self.sides(&run.endpoints, stop.clone()).await {
+            Ok(s) => s,
+            Err(_) if stop.load(Ordering::SeqCst) => return Ok(stopped_report()),
+            Err(e) => return Err(e),
+        };
         let (ours, theirs) = Self::listings_marked(&sides).await;
-        let (mut ours, theirs) = (ours?, theirs?);
+        let (mut ours, theirs) = match (ours, theirs) {
+            (Ok(o), Ok(t)) => (o, t),
+            _ if stop.load(Ordering::SeqCst) => return Ok(stopped_report()),
+            (o, t) => (o?, t?),
+        };
         let mut reports = Vec::new();
         // the markers each pair saw at the start of this run (both sides known), and the pairs skipped for them
         let mut seen: Vec<Option<(String, String)>> = vec![None; run.pairs.len()];
         let mut skipped = vec![false; run.pairs.len()];
         for (idx, pr) in run.pairs.iter().enumerate() {
-            let report = |plan: PairPlan, outcome| PairReport {
+            let report = |plan: PairPlan, outcome, is_skipped: bool| PairReport {
                 plan,
                 outcome,
                 done: Vec::new(),
+                skipped: is_skipped,
             };
             let blank = PairPlan {
                 pair: Some(pr.pair),
                 ..PairPlan::default()
             };
             if gate.stopped() {
-                reports.push(report(blank, Outcome::Stopped));
+                reports.push(report(blank, Outcome::Stopped, false));
                 continue;
             }
             let Some((t, t_marker)) = theirs
@@ -1053,6 +1124,7 @@ impl Engine for VEngine {
                 reports.push(report(
                     blank,
                     Outcome::Blocked(Block::Gone("the calendar is not at the provider".into())),
+                    false,
                 ));
                 continue;
             };
@@ -1092,13 +1164,14 @@ impl Engine for VEngine {
                     }
                     Err(e) => {
                         if gate.stopped() {
-                            reports.push(report(blank, Outcome::Stopped));
+                            reports.push(report(blank, Outcome::Stopped, false));
                         } else {
                             reports.push(report(
                                 blank,
                                 Outcome::Blocked(Block::Failed(
                                     err("making our calendar", &e, &sides.tap).message,
                                 )),
+                                false,
                             ));
                         }
                         continue;
@@ -1115,7 +1188,7 @@ impl Engine for VEngine {
                     && self.read_marks(&pr.pair).as_ref() == Some(&marks)
                 {
                     skipped[idx] = true;
-                    reports.push(report(blank, Outcome::Done));
+                    reports.push(report(blank, Outcome::Done, true));
                     continue;
                 }
                 seen[idx] = Some(marks);
@@ -1129,34 +1202,71 @@ impl Engine for VEngine {
                     run.winner,
                     true,
                     run.allow_empty,
+                    run.limit,
                 )
                 .await
             {
                 Ok(p) => p,
+                Err(_) if gate.stopped() => {
+                    reports.push(report(blank, Outcome::Stopped, false));
+                    continue;
+                }
                 Err(e) if e.fault.refused() => return Err(e),
                 Err(e) => {
-                    reports.push(report(blank, Outcome::Blocked(Block::Failed(e.message))));
+                    reports.push(report(
+                        blank,
+                        Outcome::Blocked(Block::Failed(e.message)),
+                        false,
+                    ));
                     continue;
                 }
             };
-            if let Some(b) = planned.plan.blocked.clone() {
-                reports.push(report(planned.plan, Outcome::Blocked(b)));
+            if planned.plan.base_missing && pr.expect_base {
+                reports.push(report(
+                    planned.plan,
+                    Outcome::Blocked(Block::BaseMissing),
+                    false,
+                ));
                 continue;
             }
-            if planned.plan.base_missing && pr.expect_base {
-                reports.push(report(planned.plan, Outcome::Blocked(Block::BaseMissing)));
+            if let Some(b) = planned.plan.blocked.clone() {
+                reports.push(report(planned.plan, Outcome::Blocked(b), false));
                 continue;
             }
             if gate.stopped() {
-                reports.push(report(planned.plan, Outcome::Stopped));
+                reports.push(report(planned.plan, Outcome::Stopped, false));
                 continue;
             }
-            if let Decision::Hold(why) = gate.decide(&planned.plan) {
-                reports.push(report(planned.plan, Outcome::Held(why)));
-                continue;
+            match gate.decide(&planned.plan) {
+                Decision::Execute => {}
+                Decision::Hold(why) => {
+                    reports.push(report(planned.plan, Outcome::Held(why), false));
+                    continue;
+                }
+                Decision::Fail(why) => {
+                    reports.push(report(
+                        planned.plan,
+                        Outcome::Blocked(Block::Failed(why)),
+                        false,
+                    ));
+                    continue;
+                }
             }
+            struct FinishGuard<'a> {
+                gate: &'a dyn Gate,
+                pair: Option<PairId>,
+            }
+            impl Drop for FinishGuard<'_> {
+                fn drop(&mut self) {
+                    self.gate.finish(self.pair);
+                }
+            }
+            let _finish = FinishGuard {
+                gate,
+                pair: planned.plan.pair,
+            };
             let Some(mut batch) = planned.batch.take() else {
-                reports.push(report(planned.plan, Outcome::Done));
+                reports.push(report(planned.plan, Outcome::Done, false));
                 continue;
             };
             resolve_batch(&mut batch, &KeepSide(run.winner));
@@ -1183,12 +1293,17 @@ impl Engine for VEngine {
                     }
                 }
                 Err(e) => {
-                    reports.push(report(
-                        planned.plan,
-                        Outcome::Blocked(Block::Failed(format!(
-                            "the record of what was already copied: {e}"
-                        ))),
-                    ));
+                    if stop.load(Ordering::SeqCst) {
+                        reports.push(report(planned.plan, Outcome::Stopped, false));
+                    } else {
+                        reports.push(report(
+                            planned.plan,
+                            Outcome::Blocked(Block::Failed(format!(
+                                "the record of what was already copied: {e}"
+                            ))),
+                            false,
+                        ));
+                    }
                     continue;
                 }
             }
@@ -1208,28 +1323,27 @@ impl Engine for VEngine {
                     error,
                 });
             }
-            let outcome = if stopped_now {
-                Outcome::Stopped
-            } else if let Some(text) = pair_level.filter(|_| done.is_empty()) {
-                Outcome::Blocked(Block::Failed(text))
-            } else {
-                Outcome::Done
-            };
+            let outcome = batch_outcome(stopped_now, pair_level);
             reports.push(PairReport {
                 plan: planned.plan,
                 outcome,
                 done,
+                skipped: false,
             });
         }
-        // The markers are kept only for a pair that ran through without a single failure; any other end forgets
-        // them, so the next run looks at the pair again. They are the ones read before the run: a run that wrote
-        // changes the calendar it wrote to, so the run after it looks once more and keeps the settled markers.
+        // The markers are kept only for a pair that ran through without a single real failure (held server-scheduled
+        // events stay quiet until either side changes); any other end forgets them, so the next run looks again.
         for (idx, pr) in run.pairs.iter().enumerate() {
             if skipped[idx] {
                 continue;
             }
             let clean = reports.get(idx).is_some_and(|r| {
-                matches!(r.outcome, Outcome::Done) && r.done.iter().all(|d| d.error.is_none())
+                matches!(r.outcome, Outcome::Done)
+                    && r.done.iter().all(|d| {
+                        d.error
+                            .as_deref()
+                            .is_none_or(crate::mailsafe::is_held_event)
+                    })
             });
             match (&seen[idx], clean) {
                 (Some(marks), true) => self.write_marks(&pr.pair, marks),
@@ -1242,5 +1356,24 @@ impl Engine for VEngine {
             backoff,
             requests: sides.tap.requests(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_level_batch_error_is_not_dropped_when_done_is_non_empty() {
+        let out = batch_outcome(false, Some("storage failed without uid".into()));
+        assert_eq!(
+            out,
+            Outcome::Blocked(Block::Failed("storage failed without uid".into()))
+        );
+        assert_eq!(
+            batch_outcome(true, Some("ignored".into())),
+            Outcome::Stopped
+        );
+        assert_eq!(batch_outcome(false, None), Outcome::Done);
     }
 }

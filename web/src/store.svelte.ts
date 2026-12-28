@@ -62,8 +62,10 @@ export async function start() {
   es.onerror = () => (app.streaming = false); // the browser reconnects and replays by Last-Event-ID
   es.onmessage = (ev) => {
     const row: Activity = JSON.parse(ev.data);
+    const prev = app.rows.find((r) => r.id === row.id);
+    const resolved = !!prev && !prev.ok && prev.op === "error" && row.ok;
     upsert(row);
-    if (row.op === "state") reload();
+    if (row.op === "state" || row.op === "error" || resolved) reload();
   };
 }
 

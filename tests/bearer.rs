@@ -148,18 +148,19 @@ async fn every_request_asks_the_source_and_the_guard_rules_hold() {
         );
         assert_eq!(s[0].2, None);
     }
-    // Stop: a write is refused before it asks for a token or reaches the server; a read goes on
+    // Stop: every request (writes and reads) is refused before it asks for a token or reaches the server
     stop.store(true, Ordering::SeqCst);
     let e = send(&mut g, "PUT", &url).await.expect_err("stopped");
     assert!(matches!(e, GuardError::Stopped));
     let e = send(&mut g, "DELETE", &url).await.expect_err("stopped");
     assert!(matches!(e, GuardError::Stopped));
-    assert_eq!(send(&mut g, "REPORT", &url).await.expect("a read"), 200);
-    assert_eq!(seen.lock().expect("lock").len(), 4);
+    let e = send(&mut g, "REPORT", &url).await.expect_err("stopped");
+    assert!(matches!(e, GuardError::Stopped));
+    assert_eq!(seen.lock().expect("lock").len(), 3);
     assert_eq!(
         b.n.load(Ordering::SeqCst),
-        4,
-        "the refused writes asked for no token"
+        3,
+        "the refused requests asked for no token"
     );
 }
 

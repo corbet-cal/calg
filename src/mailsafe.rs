@@ -145,6 +145,471 @@ fn server_scheduled(ics: &str) -> bool {
     found
 }
 
+/// The phrase carried by every error where a meeting scheduled by our server was held to avoid sending mail.
+pub const NO_CANCEL_MAIL: &str = "was not written so no cancellation mail is sent";
+
+/// Whether an item error message is a server-scheduled meeting edit held to avoid sending cancellation mail.
+pub fn is_held_event(msg: &str) -> bool {
+    msg.contains(NO_CANCEL_MAIL)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RecurrenceKey {
+    Master,
+    /// Exact Unix timestamp in seconds.
+    Instant(i64),
+    /// Date-only recurrence key encoded as `YYYYMMDD`.
+    Date(u32),
+    /// Fallback when a timezone or floating time cannot be resolved to an instant.
+    Raw(String),
+}
+
+#[derive(Clone, Debug)]
+struct TzRule {
+    /// Start local datetime as `(year, month, day, hour, min, sec)` and its wall-clock seconds.
+    dtstart_local: i64,
+    offset_from: i64,
+    offset_to: i64,
+    /// `RRULE` fields when yearly.
+    yearly: bool,
+    bymonth: Option<u32>,
+    /// `(ordinal, weekday)` where weekday is 0=SU..6=SA and ordinal 0 means any occurrence.
+    byday: Vec<(i32, u32)>,
+    bymonthday: Option<i32>,
+    until_utc: Option<i64>,
+    /// Additional local `RDATE` timestamps (in seconds).
+    rdates_local: Vec<i64>,
+}
+
+#[derive(Default, Clone, Debug)]
+struct TzInfo {
+    rules: Vec<TzRule>,
+}
+
+/// Howard Hinnant's civil-to-days formula: days since 1970-01-01.
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Day of week for a civil date: 0=SU, 1=MO, ..., 6=SA.
+fn weekday_of(y: i32, m: u32, d: u32) -> u32 {
+    (days_from_civil(y, m, d) + 4).rem_euclid(7) as u32
+}
+
+fn parse_utc_offset(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1i64, &s[1..]),
+        b'-' => (-1i64, &s[1..]),
+        _ => return None,
+    };
+    if rest.len() != 4 && rest.len() != 6 {
+        return None;
+    }
+    let hh: i64 = rest[0..2].parse().ok()?;
+    let mm: i64 = rest[2..4].parse().ok()?;
+    let ss: i64 = if rest.len() == 6 {
+        rest[4..6].parse().ok()?
+    } else {
+        0
+    };
+    Some(sign * (hh * 3600 + mm * 60 + ss))
+}
+
+struct ParsedDt {
+    y: i32,
+    m: u32,
+    d: u32,
+    hh: u32,
+    mm: u32,
+    ss: u32,
+    is_utc: bool,
+    is_date: bool,
+}
+
+/// Parses `YYYYMMDD` or `YYYYMMDDTHHMMSS[Z]`.
+fn parse_ical_dt(s: &str) -> Option<ParsedDt> {
+    let s = s.trim();
+    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let y = s[0..4].parse().ok()?;
+        let m = s[4..6].parse().ok()?;
+        let d = s[6..8].parse().ok()?;
+        return Some(ParsedDt {
+            y,
+            m,
+            d,
+            hh: 0,
+            mm: 0,
+            ss: 0,
+            is_utc: false,
+            is_date: true,
+        });
+    }
+    if s.len() != 15 && s.len() != 16 {
+        return None;
+    }
+    let is_utc = if s.len() == 16 {
+        if !s.ends_with(['Z', 'z']) {
+            return None;
+        }
+        true
+    } else {
+        false
+    };
+    if s.as_bytes().get(8) != Some(&b'T') && s.as_bytes().get(8) != Some(&b't') {
+        return None;
+    }
+    let y = s[0..4].parse().ok()?;
+    let m = s[4..6].parse().ok()?;
+    let d = s[6..8].parse().ok()?;
+    let hh = s[9..11].parse().ok()?;
+    let mm = s[11..13].parse().ok()?;
+    let ss = s[13..15].parse().ok()?;
+    Some(ParsedDt {
+        y,
+        m,
+        d,
+        hh,
+        mm,
+        ss,
+        is_utc,
+        is_date: false,
+    })
+}
+
+fn local_secs(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> i64 {
+    days_from_civil(y, m, d) * 86_400 + i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss)
+}
+
+fn parse_byday(val: &str) -> Option<(i32, u32)> {
+    let val = val.trim().to_ascii_uppercase();
+    if val.len() < 2 {
+        return None;
+    }
+    let (ord_s, day_s) = val.split_at(val.len() - 2);
+    let wd = match day_s {
+        "SU" => 0,
+        "MO" => 1,
+        "TU" => 2,
+        "WE" => 3,
+        "TH" => 4,
+        "FR" => 5,
+        "SA" => 6,
+        _ => return None,
+    };
+    let ord = if ord_s.is_empty() {
+        0
+    } else {
+        ord_s.parse().ok()?
+    };
+    Some((ord, wd))
+}
+
+fn matching_day_in_month(
+    y: i32,
+    m: u32,
+    byday: &[(i32, u32)],
+    bymonthday: Option<i32>,
+) -> Option<u32> {
+    let dim = days_in_month(y, m);
+    if let Some(md) = bymonthday {
+        let day = if md > 0 { md } else { dim as i32 + 1 + md };
+        if day >= 1 && day <= dim as i32 {
+            return Some(day as u32);
+        }
+        return None;
+    }
+    if let Some(&(ord, wd)) = byday.first() {
+        if ord > 0 {
+            let mut count = 0;
+            for d in 1..=dim {
+                if weekday_of(y, m, d) == wd {
+                    count += 1;
+                    if count == ord {
+                        return Some(d);
+                    }
+                }
+            }
+        } else if ord < 0 {
+            let mut count = 0;
+            for d in (1..=dim).rev() {
+                if weekday_of(y, m, d) == wd {
+                    count -= 1;
+                    if count == ord {
+                        return Some(d);
+                    }
+                }
+            }
+        } else {
+            for d in 1..=dim {
+                if weekday_of(y, m, d) == wd {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+impl TzInfo {
+    /// Returns the UTC offset (in seconds) active for the given local datetime.
+    fn offset_for(&self, y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<i64> {
+        let target_local = local_secs(y, m, d, hh, mm, ss);
+        let mut best: Option<(i64, i64)> = None; // (transition_local, offset_to)
+        let mut earliest_from: Option<(i64, i64)> = None;
+        for r in &self.rules {
+            match earliest_from {
+                None => earliest_from = Some((r.dtstart_local, r.offset_from)),
+                Some((t, _)) if r.dtstart_local < t => {
+                    earliest_from = Some((r.dtstart_local, r.offset_from));
+                }
+                _ => {}
+            }
+            let tod = r.dtstart_local.rem_euclid(86_400);
+            // Initial DTSTART transition
+            if r.dtstart_local <= target_local && best.is_none_or(|(bt, _)| r.dtstart_local >= bt) {
+                best = Some((r.dtstart_local, r.offset_to));
+            }
+            // RDATE transitions
+            for &rd in &r.rdates_local {
+                if rd <= target_local && best.is_none_or(|(bt, _)| rd >= bt) {
+                    best = Some((rd, r.offset_to));
+                }
+            }
+            // Yearly RRULE transitions up to year `y`
+            if r.yearly {
+                let start_days = r.dtstart_local.div_euclid(86_400);
+                // Approximate starting year from start_days
+                let start_year = (start_days as f64 / 365.2425).floor() as i32 + 1970 - 1;
+                let from_y = start_year.max(y - 200);
+                let month = r.bymonth.unwrap_or(m);
+                let check_year = |yr: i32, best: &mut Option<(i64, i64)>| {
+                    let day = if !r.byday.is_empty() || r.bymonthday.is_some() {
+                        matching_day_in_month(yr, month, &r.byday, r.bymonthday)
+                    } else {
+                        Some(d)
+                    };
+                    let Some(day) = day else { return };
+                    let t_local = days_from_civil(yr, month, day) * 86_400 + tod;
+                    if t_local < r.dtstart_local || t_local > target_local {
+                        return;
+                    }
+                    if let Some(until) = r.until_utc
+                        && t_local - r.offset_from > until
+                    {
+                        return;
+                    }
+                    if best.is_none_or(|(bt, _)| t_local >= bt) {
+                        *best = Some((t_local, r.offset_to));
+                    }
+                };
+                for yr in (from_y..=y).rev() {
+                    let prev_best = best;
+                    check_year(yr, &mut best);
+                    if best != prev_best {
+                        // Most recent transition for this rule found.
+                        break;
+                    }
+                }
+            }
+        }
+        best.map(|(_, off)| off)
+            .or_else(|| earliest_from.map(|(_, off)| off))
+    }
+}
+
+fn parse_vtimezones(ics: &str) -> BTreeMap<String, TzInfo> {
+    let eol = if ics.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = ics.split(eol).collect();
+    let mut tzs: BTreeMap<String, TzInfo> = BTreeMap::new();
+    let mut in_tz = false;
+    let mut tzid = String::new();
+    let mut info = TzInfo::default();
+    let mut rule: Option<TzRule> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i + 1;
+        while j < lines.len() && lines[j].starts_with([' ', '\t']) {
+            j += 1;
+        }
+        let first = lines[i];
+        let upper = first.get(..20).unwrap_or(first).to_ascii_uppercase();
+        if upper.starts_with("BEGIN:VTIMEZONE") {
+            in_tz = true;
+            tzid.clear();
+            info = TzInfo::default();
+            rule = None;
+        } else if upper.starts_with("END:VTIMEZONE") {
+            if in_tz && !tzid.is_empty() {
+                tzs.insert(tzid.to_ascii_lowercase(), std::mem::take(&mut info));
+            }
+            in_tz = false;
+            rule = None;
+        } else if in_tz {
+            if upper.starts_with("BEGIN:STANDARD") || upper.starts_with("BEGIN:DAYLIGHT") {
+                rule = Some(TzRule {
+                    dtstart_local: 0,
+                    offset_from: 0,
+                    offset_to: 0,
+                    yearly: false,
+                    bymonth: None,
+                    byday: Vec::new(),
+                    bymonthday: None,
+                    until_utc: None,
+                    rdates_local: Vec::new(),
+                });
+            } else if upper.starts_with("END:STANDARD") || upper.starts_with("END:DAYLIGHT") {
+                if let Some(r) = rule.take() {
+                    info.rules.push(r);
+                }
+            } else if let Some(r) = rule.as_mut() {
+                let full = unfold(&lines[i..j]);
+                if let Some((head, val)) = split_line(&full) {
+                    let name = head.split(';').next().unwrap_or(head).to_ascii_uppercase();
+                    match name.as_str() {
+                        "DTSTART" => {
+                            if let Some(dt) = parse_ical_dt(val) {
+                                r.dtstart_local = local_secs(dt.y, dt.m, dt.d, dt.hh, dt.mm, dt.ss);
+                            }
+                        }
+                        "TZOFFSETFROM" => {
+                            if let Some(off) = parse_utc_offset(val) {
+                                r.offset_from = off;
+                            }
+                        }
+                        "TZOFFSETTO" => {
+                            if let Some(off) = parse_utc_offset(val) {
+                                r.offset_to = off;
+                            }
+                        }
+                        "RRULE" => {
+                            for part in val.split(';') {
+                                if let Some((k, v)) = part.split_once('=') {
+                                    match k.trim().to_ascii_uppercase().as_str() {
+                                        "FREQ" if v.trim().eq_ignore_ascii_case("YEARLY") => {
+                                            r.yearly = true;
+                                        }
+                                        "BYMONTH" => {
+                                            r.bymonth = v.trim().parse().ok();
+                                        }
+                                        "BYDAY" => {
+                                            for item in v.split(',') {
+                                                if let Some(bd) = parse_byday(item) {
+                                                    r.byday.push(bd);
+                                                }
+                                            }
+                                        }
+                                        "BYMONTHDAY" => {
+                                            r.bymonthday = v.trim().parse().ok();
+                                        }
+                                        "UNTIL" => {
+                                            if let Some(dt) = parse_ical_dt(v) {
+                                                let l = local_secs(
+                                                    dt.y, dt.m, dt.d, dt.hh, dt.mm, dt.ss,
+                                                );
+                                                r.until_utc = Some(if dt.is_utc {
+                                                    l
+                                                } else {
+                                                    l - r.offset_from
+                                                });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        "RDATE" => {
+                            for item in val.split(',') {
+                                if let Some(dt) = parse_ical_dt(item) {
+                                    r.rdates_local
+                                        .push(local_secs(dt.y, dt.m, dt.d, dt.hh, dt.mm, dt.ss));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if upper.starts_with("TZID:") {
+                let full = unfold(&lines[i..j]);
+                if let Some((_, val)) = split_line(&full) {
+                    tzid = val.trim().to_owned();
+                }
+            }
+        }
+        i = j;
+    }
+    tzs
+}
+
+fn recurrence_key(line: &str, tzs: &BTreeMap<String, TzInfo>) -> RecurrenceKey {
+    let Some((head, value)) = split_line(line) else {
+        return RecurrenceKey::Raw(line.to_ascii_lowercase());
+    };
+    let parts = split_params(head);
+    let mut tzid: Option<&str> = None;
+    let mut value_date = false;
+    for p in &parts[1..] {
+        if let Some((k, v)) = p.split_once('=') {
+            let v = v.trim_matches('"');
+            if k.eq_ignore_ascii_case("TZID") {
+                tzid = Some(v);
+            } else if k.eq_ignore_ascii_case("VALUE") && v.eq_ignore_ascii_case("DATE") {
+                value_date = true;
+            }
+        }
+    }
+    let val = value.trim();
+    if let Some(dt) = parse_ical_dt(val) {
+        if dt.is_date || value_date {
+            return RecurrenceKey::Date((dt.y.max(0) as u32) * 10_000 + dt.m * 100 + dt.d);
+        }
+        let secs = local_secs(dt.y, dt.m, dt.d, dt.hh, dt.mm, dt.ss);
+        if dt.is_utc {
+            return RecurrenceKey::Instant(secs);
+        }
+        if let Some(tz) = tzid {
+            let tz_low = tz.to_ascii_lowercase();
+            if matches!(tz_low.as_str(), "utc" | "etc/utc" | "gmt" | "etc/gmt") {
+                return RecurrenceKey::Instant(secs);
+            }
+            if let Some(info) = tzs.get(&tz_low)
+                && let Some(off) = info.offset_for(dt.y, dt.m, dt.d, dt.hh, dt.mm, dt.ss)
+            {
+                return RecurrenceKey::Instant(secs - off);
+            }
+            return RecurrenceKey::Raw(format!("{tz_low}:{}", val.to_ascii_lowercase()));
+        }
+    }
+    RecurrenceKey::Raw(val.to_ascii_lowercase())
+}
+
 #[derive(Default)]
 struct EventPeople {
     /// Organiser addresses (lowercased value after the first unquoted colon) that the server schedules itself.
@@ -153,12 +618,13 @@ struct EventPeople {
     attendees: BTreeSet<String>,
 }
 
-/// Parses every `VEVENT` in `ics` (keyed by normalized `RECURRENCE-ID`), ignoring `VALARM` blocks.
-fn event_people(ics: &str) -> BTreeMap<String, EventPeople> {
+/// Parses every `VEVENT` in `ics` (keyed by [`RecurrenceKey`]), ignoring `VALARM` blocks.
+fn event_people(ics: &str) -> BTreeMap<RecurrenceKey, EventPeople> {
+    let tzs = parse_vtimezones(ics);
     let eol = if ics.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = ics.split(eol).collect();
-    let mut events: BTreeMap<String, EventPeople> = BTreeMap::new();
-    let mut current: Option<(String, EventPeople)> = None;
+    let mut events: BTreeMap<RecurrenceKey, EventPeople> = BTreeMap::new();
+    let mut current: Option<(RecurrenceKey, EventPeople)> = None;
     let mut alarm = 0usize;
     let mut i = 0;
     while i < lines.len() {
@@ -169,7 +635,7 @@ fn event_people(ics: &str) -> BTreeMap<String, EventPeople> {
         let first = lines[i];
         let upper = first.get(..16).unwrap_or(first).to_ascii_uppercase();
         if upper.starts_with("BEGIN:VEVENT") {
-            current = Some((String::new(), EventPeople::default()));
+            current = Some((RecurrenceKey::Master, EventPeople::default()));
             alarm = 0;
         } else if upper.starts_with("END:VEVENT") {
             if let Some((key, people)) = current.take() {
@@ -188,9 +654,7 @@ fn event_people(ics: &str) -> BTreeMap<String, EventPeople> {
                 };
                 if named("RECURRENCE-ID") {
                     let full = unfold(&lines[i..j]);
-                    if let Some((_, v)) = split_line(&full) {
-                        *rec_id = v.trim().to_ascii_lowercase();
-                    }
+                    *rec_id = recurrence_key(&full, &tzs);
                 } else if named("ORGANIZER") {
                     let full = unfold(&lines[i..j]);
                     if let Some((_, v)) = split_line(&full) {
@@ -221,28 +685,55 @@ fn check_server_scheduled_edit(
 ) -> std::result::Result<(), &'static str> {
     let before = event_people(stored);
     let after = event_people(incoming);
-    for (rec_id, old) in before {
+    let had_master = before.contains_key(&RecurrenceKey::Master);
+    for (rec_id, old) in &before {
         if old.server_organizers.is_empty() {
             continue;
         }
-        let Some(new) = after.get(&rec_id) else {
+        if let Some(new) = after.get(rec_id) {
+            if !old
+                .server_organizers
+                .iter()
+                .all(|o| new.organizers.contains(o))
+            {
+                return Err(
+                    "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+                );
+            }
+            if !old.attendees.iter().all(|a| new.attendees.contains(a)) {
+                return Err(
+                    "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+                );
+            }
+        } else if *rec_id == RecurrenceKey::Master {
             return Err(
                 "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
             );
-        };
-        if !old
-            .server_organizers
-            .iter()
-            .all(|o| new.organizers.contains(o))
-        {
-            return Err(
-                "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
-            );
-        }
-        if !old.attendees.iter().all(|a| new.attendees.contains(a)) {
-            return Err(
-                "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
-            );
+        } else {
+            let Some(after_master) = after.get(&RecurrenceKey::Master) else {
+                return Err(
+                    "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+                );
+            };
+            if !old
+                .server_organizers
+                .iter()
+                .all(|o| after_master.organizers.contains(o))
+            {
+                return Err(
+                    "this change removes the organiser of a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+                );
+            }
+            if !had_master
+                && !old
+                    .attendees
+                    .iter()
+                    .all(|a| after_master.attendees.contains(a))
+            {
+                return Err(
+                    "this change removes guests from a meeting scheduled by the server and was not written so no cancellation mail is sent; make the change on our server instead",
+                );
+            }
         }
     }
     Ok(())
@@ -345,23 +836,32 @@ pub struct Mailsafe {
     inner: Arc<dyn Storage>,
     pin: Option<String>,
     tap: Arc<Tap>,
+    /// True when wrapping our server (where server-scheduled cancellation protection applies).
+    ours: bool,
 }
 
 impl Mailsafe {
-    pub fn wrap(inner: Arc<dyn Storage>, tap: Arc<Tap>) -> Arc<dyn Storage> {
+    pub fn wrap(inner: Arc<dyn Storage>, tap: Arc<Tap>, ours: bool) -> Arc<dyn Storage> {
         Arc::new(Mailsafe {
             inner,
             pin: None,
             tap,
+            ours,
         })
     }
 
     /// The wrapper of a pair's side: discovery finds only `href`.
-    pub fn pinned(inner: Arc<dyn Storage>, href: &str, tap: Arc<Tap>) -> Arc<dyn Storage> {
+    pub fn pinned(
+        inner: Arc<dyn Storage>,
+        href: &str,
+        tap: Arc<Tap>,
+        ours: bool,
+    ) -> Arc<dyn Storage> {
         Arc::new(Mailsafe {
             tap,
             inner,
             pin: Some(href.to_owned()),
+            ours,
         })
     }
 }
@@ -457,7 +957,9 @@ impl Storage for Mailsafe {
         // of this (`Schedule-Reply: F` keeps it silent).
         let (stored, _) = self.inner.get_item(href).await?;
         let mut item = safe(item);
-        if let Err(msg) = check_server_scheduled_edit(stored.as_str(), item.as_str()) {
+        if self.ours
+            && let Err(msg) = check_server_scheduled_edit(stored.as_str(), item.as_str())
+        {
             return Err(ErrorKind::InvalidData.error(msg));
         }
         if server_scheduled(stored.as_str())
@@ -560,6 +1062,41 @@ mod tests {
         assert_eq!(
             schedule_agent_client(lf),
             "BEGIN:VEVENT\nATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:a@x.example\nEND:VEVENT"
+        );
+    }
+
+    #[test]
+    fn vtimezone_winter_and_summer_recurrence_ids_match_utc_instants() {
+        let vtz = "BEGIN:VTIMEZONE\r\n\
+TZID:Europe/Zurich\r\n\
+BEGIN:STANDARD\r\n\
+DTSTART:19701025T030000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n\
+TZOFFSETFROM:+0200\r\n\
+TZOFFSETTO:+0100\r\n\
+END:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\n\
+DTSTART:19700329T020000\r\n\
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+TZOFFSETFROM:+0100\r\n\
+TZOFFSETTO:+0200\r\n\
+END:DAYLIGHT\r\n\
+END:VTIMEZONE\r\n";
+        let tzs = parse_vtimezones(&format!("BEGIN:VCALENDAR\r\n{vtz}END:VCALENDAR\r\n"));
+        // Winter: 2027-01-05 10:00 +01:00 == 09:00 UTC
+        assert_eq!(
+            recurrence_key("RECURRENCE-ID;TZID=Europe/Zurich:20270105T100000", &tzs),
+            recurrence_key("RECURRENCE-ID:20270105T090000Z", &tzs),
+        );
+        // Summer: 2027-07-05 10:00 +02:00 == 08:00 UTC
+        assert_eq!(
+            recurrence_key("RECURRENCE-ID;TZID=Europe/Zurich:20270705T100000", &tzs),
+            recurrence_key("RECURRENCE-ID:20270705T080000Z", &tzs),
+        );
+        // Different instant does not match
+        assert_ne!(
+            recurrence_key("RECURRENCE-ID;TZID=Europe/Zurich:20270705T100000", &tzs),
+            recurrence_key("RECURRENCE-ID:20270705T090000Z", &tzs),
         );
     }
 }

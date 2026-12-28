@@ -41,6 +41,7 @@ fn run_for(cal: &str, expect_base: bool) -> Run {
         }],
         winner: Winner::Ours,
         allow_empty: false,
+        limit: Some((10, 10)),
     }
 }
 

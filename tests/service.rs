@@ -821,6 +821,9 @@ impl calg::engine::Gate for Hooked<'_> {
     fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.gate.stop_flag()
     }
+    fn finish(&self, pair: Option<PairId>) {
+        self.gate.finish(pair);
+    }
     fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
         let decision = self.gate.decide(plan);
         let armed = self.engine.pair.lock().expect("lock").take();
@@ -1008,9 +1011,13 @@ async fn a_failed_count_holds_removals_instead_of_skipping_the_percent_check() {
         "removals ran despite failed count: {:?}",
         r.rows
     );
+    assert!(
+        r.error.is_some(),
+        "failed count must fail the run for retry"
+    );
     assert_eq!(
         w.rec.pair(&w.pair).await.expect("pair").state,
-        PairState::Held
+        PairState::Live
     );
 }
 
@@ -1615,7 +1622,9 @@ async fn review_of_incomplete_listing_refuses_execute_until_listing_heals() {
     let w = world("svc_incomplete_review", quiet()).await;
     w.engine.block(
         &w.pair,
-        calg::engine::Block::Incomplete("A calendar listing had an entry that failed (HTTP 403).".into()),
+        calg::engine::Block::Incomplete(
+            "A calendar listing had an entry that failed (HTTP 403).".into(),
+        ),
     );
     w.svc.run_now(&cx("ir1"), &w.conn).await.expect("run");
     assert_eq!(
@@ -1691,9 +1700,15 @@ impl calg::engine::Gate for UntickOnPairGate<'_> {
     fn stop_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.gate.stop_flag()
     }
+    fn finish(&self, pair: Option<PairId>) {
+        self.gate.finish(pair);
+    }
     fn decide(&self, plan: &calg::engine::PairPlan) -> calg::engine::Decision {
         if plan.pair == Some(self.engine.trigger_pair)
-            && self.engine.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            && self
+                .engine
+                .armed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
             && let Some(svc) = self.engine.svc.get()
         {
             tokio::task::block_in_place(|| {
@@ -1860,7 +1875,8 @@ async fn stop_racing_with_execute_preview_always_emits_stopped_state_after_live(
             let _ = w.svc.stop(&cx(&format!("sre_r{i}")), None, &w.conn).await;
         }
         let _ = exec_task.await;
-        if saw_live && w.rec.connection(&w.conn).await.expect("conn").state == ConnectionState::Stopped
+        if saw_live
+            && w.rec.connection(&w.conn).await.expect("conn").state == ConnectionState::Stopped
         {
             let rows = w
                 .rec

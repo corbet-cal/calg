@@ -4,7 +4,7 @@
 //! * adds the login: HTTP Basic (the secret is held in memory only and never logged), or a bearer token that the
 //!   person's sign-in provides, asked for before EVERY request (so a token that runs out in the middle of a run
 //!   is renewed, and a sign-in that is gone ends the run with its own marker, [`SIGNIN_TEXT`]);
-//! * refuses every WRITE (PUT, DELETE, MKCOL, ...) once the stop flag is set: a request in flight completes,
+//! * refuses every request (reads and writes alike) once the stop flag is set: a request in flight completes,
 //!   the next one does not start (D9: Stop is checked before every item);
 //! * puts `Schedule-Reply: F` on every DELETE, so a removal that travels never sends a cancellation or a
 //!   decline from the server (the first half of the mail rule, E8; the other half is `mailsafe`);
@@ -82,7 +82,7 @@ pub enum GuardError {
 impl fmt::Debug for GuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GuardError::Stopped => f.write_str("Stopped"),
+            GuardError::Stopped => write!(f, "Stopped({STOPPED_TEXT:?})"),
             GuardError::SignIn(_) => write!(f, "SignIn({:?})", self.to_string()),
             GuardError::Http(e) => write!(f, "Http({e:?})"),
         }
@@ -134,13 +134,6 @@ impl<S: Clone> Clone for Guard<S> {
     }
 }
 
-fn is_write(m: &Method) -> bool {
-    !matches!(
-        m.as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "PROPFIND" | "REPORT"
-    )
-}
-
 impl<S, B> Service<Request<String>> for Guard<S>
 where
     S: Service<Request<String>, Response = Response<B>> + Clone + Send + 'static,
@@ -161,8 +154,7 @@ where
     }
 
     fn call(&mut self, mut req: Request<String>) -> Self::Future {
-        let write = is_write(req.method());
-        if write && self.stop.load(Ordering::SeqCst) {
+        if self.stop.load(Ordering::SeqCst) {
             return Box::pin(std::future::ready(Err(GuardError::Stopped)));
         }
         if req.method() == Method::DELETE {
@@ -205,7 +197,7 @@ where
                         ),
                     })?;
                     // a Stop may have completed while the token was being renewed
-                    if write && stop.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) {
                         return Err(GuardError::Stopped);
                     }
                     let mut v = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
@@ -276,13 +268,17 @@ fn listing_failure(xml: &str, req_path: &str, sync: bool) -> Option<u16> {
                 }
             }
         }
-        if any_propstat && !any_ok {
+        if any_propstat && !any_ok && !sync {
             let href = resp
                 .children()
                 .find(|n| n.has_tag_name(("DAV:", "href")))
                 .and_then(|n| n.text())
                 .unwrap_or("");
-            if crate::vengine::norm_href(href) != req_norm {
+            let href_path = href
+                .split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+                .unwrap_or(href);
+            if crate::vengine::norm_href(href_path) != req_norm {
                 return Some(first_bad.unwrap_or(404));
             }
         }

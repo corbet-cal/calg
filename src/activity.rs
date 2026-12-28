@@ -243,6 +243,46 @@ impl Record {
         r.as_ref().map(row).transpose()
     }
 
+    /// Open held-event rows (server-scheduled edits refused to avoid sending cancellation mail).
+    pub async fn open_held_events(&self, person: &PersonId) -> Res<Vec<ActRow>> {
+        let c = self.client().await?;
+        let pat = format!("%{}%", crate::mailsafe::NO_CANCEL_MAIL);
+        let rows = c
+            .query(
+                &format!(
+                    "{SELECT} WHERE person = $1 AND pair IS NOT NULL AND uid <> '' \
+                     AND op = 'error' AND ok = false AND detail LIKE $2 ORDER BY seq"
+                ),
+                &[&pid(*person), &pat],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row).collect()
+    }
+
+    /// Marks held-event rows as resolved once a non-skipped run completes without failing those uids.
+    pub async fn resolve_held_events(
+        &self,
+        pair: &PairId,
+        keep_uids: &[String],
+    ) -> Res<Vec<ActRow>> {
+        let c = self.client().await?;
+        let pat = format!("%{}%", crate::mailsafe::NO_CANCEL_MAIL);
+        let cols = &SELECT["SELECT ".len()..SELECT.len() - " FROM activity".len()];
+        let rows = c
+            .query(
+                &format!(
+                    "UPDATE activity SET ok = true, updated_at = now() \
+                     WHERE pair = $1 AND uid <> '' AND op = 'error' AND ok = false \
+                     AND detail LIKE $2 AND NOT (uid = ANY($3)) RETURNING {cols}"
+                ),
+                &[&pid(*pair), &pat, &keep_uids],
+            )
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row).collect()
+    }
+
     /// The failing row of a connection that could not be reached at all (one row, updated while it keeps failing).
     pub async fn open_connection_error(&self, connection: &ConnectionId) -> Res<Option<ActRow>> {
         let c = self.client().await?;

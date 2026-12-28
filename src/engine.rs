@@ -115,6 +115,17 @@ pub struct PairRun {
     pub expect_base: bool,
 }
 
+/// The percent half of the removal limit applies to a calendar that holds at least this many events: one removal
+/// in a calendar of five is not a mass removal.
+pub const PERCENT_FROM: usize = 20;
+
+/// Whether the removal count can breach the percent limit and therefore requires counting the target calendar.
+pub fn needs_count(removals: u32, (max, percent): (u32, u32)) -> bool {
+    removals > 0
+        && removals <= max
+        && u64::from(removals) * 100 > PERCENT_FROM as u64 * u64::from(percent)
+}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     pub connection: ConnectionId,
@@ -124,6 +135,8 @@ pub struct Run {
     pub winner: Winner,
     /// When the person is previewing or has approved a preview, an emptied calendar is planned/applied rather than skipped.
     pub allow_empty: bool,
+    /// The removal limit `(max_removals, max_percent)` when a counting listing should only run if needed.
+    pub limit: Option<(u32, u32)>,
 }
 
 /// What one pair's batch would do.
@@ -164,6 +177,8 @@ pub enum Decision {
     Execute,
     /// The pair waits for the person: `held` with the reason.
     Hold(String),
+    /// The pair cannot be checked right now (transient failure): retry later without holding.
+    Fail(String),
 }
 
 /// What the service lets the engine ask while it works.
@@ -173,6 +188,8 @@ pub trait Gate: Send + Sync {
     /// The flag behind `stopped`, for the HTTP layer: a write is refused once it is set.
     fn stop_flag(&self) -> Arc<AtomicBool>;
     fn decide(&self, plan: &PairPlan) -> Decision;
+    /// Called when an approved pair finishes executing so unticking it no longer stops later pairs.
+    fn finish(&self, _pair: Option<PairId>) {}
 }
 
 /// What happened to one pair in a run.
@@ -202,6 +219,8 @@ pub struct PairReport {
     pub plan: PairPlan,
     pub outcome: Outcome,
     pub done: Vec<Done>,
+    /// True when the pair was skipped because neither side's marker changed since the last clean run.
+    pub skipped: bool,
 }
 
 /// The server asked for less traffic (429 or 5xx): the connection's task waits before its next run (D8).
@@ -415,6 +434,7 @@ impl Engine for Scripted {
                     plan,
                     outcome: Outcome::Stopped,
                     done: Vec::new(),
+                    skipped: false,
                 });
                 continue;
             }
@@ -429,16 +449,30 @@ impl Engine for Scripted {
                     plan,
                     outcome: Outcome::Blocked(b),
                     done: Vec::new(),
+                    skipped: false,
                 });
                 continue;
             }
-            if let Decision::Hold(why) = gate.decide(&plan) {
-                reports.push(PairReport {
-                    plan,
-                    outcome: Outcome::Held(why),
-                    done: Vec::new(),
-                });
-                continue;
+            match gate.decide(&plan) {
+                Decision::Execute => {}
+                Decision::Hold(why) => {
+                    reports.push(PairReport {
+                        plan,
+                        outcome: Outcome::Held(why),
+                        done: Vec::new(),
+                        skipped: false,
+                    });
+                    continue;
+                }
+                Decision::Fail(why) => {
+                    reports.push(PairReport {
+                        plan,
+                        outcome: Outcome::Blocked(Block::Failed(why)),
+                        done: Vec::new(),
+                        skipped: false,
+                    });
+                    continue;
+                }
             }
             let failing = self.inner.lock().expect("lock").failing.clone();
             let mut done = Vec::new();
@@ -454,6 +488,7 @@ impl Engine for Scripted {
                     lost: (op.op == Op::Conflict).then(|| op.detail.clone()),
                 });
             }
+            gate.finish(plan.pair);
             if let Some(p) = plan.pair {
                 self.inner.lock().expect("lock").base.insert(p);
             }
@@ -461,6 +496,7 @@ impl Engine for Scripted {
                 plan,
                 outcome,
                 done,
+                skipped: false,
             });
         }
         let mut s = self.inner.lock().expect("lock");

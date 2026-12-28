@@ -163,8 +163,9 @@ pub async fn reconcile(
     let mut pairs = rec.pairs_of(&conn.id).await?;
 
     // vanished: the calendar of theirs is gone (nothing is deleted anywhere)
+    let norm_urls: Vec<String> = urls.iter().map(|u| norm_href(u)).collect();
     for p in &pairs {
-        let gone = !urls.contains(&p.theirs.value);
+        let gone = !norm_urls.contains(&norm_href(&p.theirs.value));
         if gone
             && !seen.theirs.is_empty()
             && matches!(p.state, PairState::Live | PairState::Held)
@@ -204,7 +205,9 @@ pub async fn reconcile(
         Ok(made)
     }
     fn has_pair(pairs: &[PairRow], theirs: &DiscCal) -> bool {
-        pairs.iter().any(|p| p.theirs.value == theirs.href)
+        pairs
+            .iter()
+            .any(|p| norm_href(&p.theirs.value) == norm_href(&theirs.href))
     }
 
     // declared pairs first: they carry a reason and are locked
@@ -225,7 +228,10 @@ pub async fn reconcile(
             (_, ConnectionState::Live) => PairState::Live,
             (_, ConnectionState::Stopped) => PairState::Stopped,
         };
-        match pairs.iter().find(|p| p.theirs.value == t.href) {
+        match pairs
+            .iter()
+            .find(|p| norm_href(&p.theirs.value) == norm_href(&t.href))
+        {
             Some(p) => {
                 kept.push(p.id);
                 if p.origin != Origin::Declared

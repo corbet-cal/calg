@@ -776,6 +776,7 @@ fn pair_run(
         }],
         winner: Winner::Ours,
         allow_empty: false,
+        limit: Some((10, 10)),
     }
 }
 
@@ -1128,12 +1129,12 @@ async fn a_change_on_either_side_between_runs_still_goes_both_ways() {
         "{:?}",
         r.pairs[0].done
     );
-    // the one listing allowed is our own calendar, read to size a removal against the person's limit
+    // A single removal cannot breach the default percent limit, so neither calendar is listed in full
     assert_eq!(theirs.reads("LIST", T1), 0, "no full listing of theirs");
     assert_eq!(
         ours.reads("LIST", O1),
-        1,
-        "our calendar is listed once, for the size check of the removal"
+        0,
+        "a single removal does not trigger a counting listing"
     );
     let mut mine = ours.events(O1);
     mine.sort();
@@ -1708,7 +1709,10 @@ async fn a_held_server_scheduled_edit_skips_quiet_runs_while_neither_side_change
 
     let r1 = engine.execute(&go(true), &gate).await.expect("run1");
     assert!(matches!(r1.pairs[0].outcome, Outcome::Done));
-    assert!(ours.events(O1).contains(&"e2.ics".to_owned()), "normal event must still sync");
+    assert!(
+        ours.events(O1).contains(&"e2.ics".to_owned()),
+        "normal event must still sync"
+    );
     assert!(
         r1.pairs[0]
             .done
@@ -1742,7 +1746,7 @@ async fn a_held_server_scheduled_edit_skips_quiet_runs_while_neither_side_change
 
 #[tokio::test]
 async fn recurring_exception_cancelled_reset_or_reformatted_tzid_is_allowed_while_guest_loss_is_held()
-{
+ {
     let vtz = "BEGIN:VTIMEZONE\r\n\
 TZID:Europe/Zurich\r\n\
 BEGIN:STANDARD\r\n\
@@ -1768,7 +1772,8 @@ RRULE:FREQ=WEEKLY\r\n{extra_master}\
 ORGANIZER:mailto:alice@example.org\r\n{master_guests}END:VEVENT\r\n{exc}END:VCALENDAR\r\n"
         )
     };
-    let two_guests = "ATTENDEE:mailto:carol@guest.example\r\nATTENDEE:mailto:dave@guest.example\r\n";
+    let two_guests =
+        "ATTENDEE:mailto:carol@guest.example\r\nATTENDEE:mailto:dave@guest.example\r\n";
     let one_guest = "ATTENDEE:mailto:dave@guest.example\r\n";
     let exc_zurich = |guests: &str, summary: &str| {
         format!(
@@ -1790,7 +1795,11 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
     };
 
     let (ours, theirs) = two_servers_with_tokens().await;
-    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved")));
+    ours.put(
+        O1,
+        "rec1.ics",
+        &make("", two_guests, &exc_zurich(two_guests, "Moved")),
+    );
     let dir = tempfile::tempdir().expect("status dir");
     let engine = VEngine::new(dir.path());
     let gate = Open(Arc::new(AtomicBool::new(false)));
@@ -1812,7 +1821,10 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
             ),
         ),
     );
-    let r = engine.execute(&go(true), &gate).await.expect("utc same instant");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("utc same instant");
     assert!(
         r.pairs[0].done.iter().all(|d| d.error.is_none()),
         "(a) UTC RECURRENCE-ID failed: {:?}",
@@ -1820,8 +1832,15 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
     );
 
     // (b) Dropping a guest from that UTC-formatted exception -> refused.
-    theirs.put(T1, "rec1.ics", &make("", two_guests, &exc_utc(one_guest, "Guest gone")));
-    let r = engine.execute(&go(true), &gate).await.expect("drop guest in utc exc");
+    theirs.put(
+        T1,
+        "rec1.ics",
+        &make("", two_guests, &exc_utc(one_guest, "Guest gone")),
+    );
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("drop guest in utc exc");
     assert!(
         r.pairs[0].done.iter().any(|d| d.error.is_some()),
         "(b) dropping guest from UTC exception was allowed: {:?}",
@@ -1834,7 +1853,10 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
         "rec1.ics",
         &make("EXDATE:20270105T090000Z\r\n", two_guests, ""),
     );
-    let r = engine.execute(&go(true), &gate).await.expect("cancel via exdate");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("cancel via exdate");
     assert!(
         r.pairs[0].done.iter().all(|d| d.error.is_none()),
         "(c) cancelling exception via EXDATE failed: {:?}",
@@ -1842,10 +1864,17 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
     );
 
     // (d) Add another exception on ours, then reset the series on theirs (dropping exception) -> allowed.
-    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved again")));
+    ours.put(
+        O1,
+        "rec1.ics",
+        &make("", two_guests, &exc_zurich(two_guests, "Moved again")),
+    );
     engine.execute(&go(true), &gate).await.expect("push exc");
     theirs.put(T1, "rec1.ics", &make("", two_guests, ""));
-    let r = engine.execute(&go(true), &gate).await.expect("reset series");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("reset series");
     assert!(
         r.pairs[0].done.iter().all(|d| d.error.is_none()),
         "(d) resetting series failed: {:?}",
@@ -1853,10 +1882,17 @@ ORGANIZER:mailto:alice@example.org\r\n{guests}END:VEVENT\r\n"
     );
 
     // (e) Resetting the series AND dropping a guest from the master -> refused.
-    ours.put(O1, "rec1.ics", &make("", two_guests, &exc_zurich(two_guests, "Moved third")));
+    ours.put(
+        O1,
+        "rec1.ics",
+        &make("", two_guests, &exc_zurich(two_guests, "Moved third")),
+    );
     engine.execute(&go(true), &gate).await.expect("push exc 2");
     theirs.put(T1, "rec1.ics", &make("", one_guest, ""));
-    let r = engine.execute(&go(true), &gate).await.expect("reset dropping master guest");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("reset dropping master guest");
     assert!(
         r.pairs[0].done.iter().any(|d| d.error.is_some()),
         "(e) dropping master guest on reset was allowed: {:?}",
@@ -1913,10 +1949,7 @@ async fn after_stop_remaining_updates_send_no_get_and_log_no_error() {
         .into_iter()
         .filter(|l| l.starts_with("GET ") || l.starts_with("PUT "))
         .collect();
-    assert!(
-        gets.is_empty(),
-        "GET/PUT sent after stop: {gets:?}"
-    );
+    assert!(gets.is_empty(), "GET/PUT sent after stop: {gets:?}");
     assert!(
         r.pairs[0].done.iter().all(|d| d.error.is_none()),
         "stopped run logged errors: {:?}",
@@ -1943,8 +1976,7 @@ async fn single_removal_with_limit_skips_counting_propfind_and_signin_on_count_p
     theirs.state.lock().expect("lock").fail_propfind_cal = true;
     theirs.clear_log();
     let mut run = go(true);
-    let _ = &mut run;
-    // Set limit once `Run::limit` exists; for now verify counting was skipped by checking LIST count.
+    run.limit = Some((10, 10));
     let plans = engine.plan(&run).await.expect("plan");
     assert_eq!(
         theirs.reads("LIST", T1),
@@ -1952,6 +1984,60 @@ async fn single_removal_with_limit_skips_counting_propfind_and_signin_on_count_p
         "1 removal should not trigger a counting PROPFIND"
     );
     assert_eq!(plans[0].ops.len(), 1);
+
+    // 3 removals when the counting request hits SignIn must propagate Fault::SignIn.
+    #[derive(Debug)]
+    struct SignInOnCount {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_after: usize,
+    }
+    impl calg::engine::Bearer for SignInOnCount {
+        fn token(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<calg::engine::Secret, calg::engine::BearerError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if n >= self.fail_after {
+                    Err(calg::engine::BearerError::SignIn("expired".into()))
+                } else {
+                    Ok(calg::engine::Secret::new("tok"))
+                }
+            })
+        }
+    }
+    ours.remove(O1, "e1.ics");
+    ours.remove(O1, "e2.ics");
+    theirs.state.lock().expect("lock").fail_propfind_cal = false;
+    // Count how many bearer calls a clean plan makes before the final counting PROPFIND.
+    let probe = Arc::new(SignInOnCount {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_after: usize::MAX,
+    });
+    let mut probe_run = go(true);
+    probe_run.limit = Some((10, 10));
+    probe_run.endpoints.theirs.bearer = Some(probe.clone());
+    let _ = engine.plan(&probe_run).await.expect("probe plan");
+    let total_calls = probe.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(total_calls >= 1);
+    let failing = Arc::new(SignInOnCount {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        fail_after: total_calls - 1,
+    });
+    let mut signin_run = go(true);
+    signin_run.limit = Some((10, 10));
+    signin_run.endpoints.theirs.bearer = Some(failing);
+    let e = engine
+        .plan(&signin_run)
+        .await
+        .expect_err("SignIn during count must propagate");
+    assert_eq!(e.fault, calg::engine::Fault::SignIn, "{e:?}");
 }
 
 #[tokio::test]
@@ -1970,7 +2056,10 @@ async fn listing_failure_ignores_sync_404_propstat_and_absolute_collection_href(
     // (1) sync-collection deletion reported as <D:propstat><D:status>404</D:status></D:propstat>.
     theirs.state.lock().expect("lock").sync_404_propstat = true;
     theirs.remove(T1, "e1.ics");
-    let r = engine.execute(&go(true), &gate).await.expect("sync 404 propstat");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("sync 404 propstat");
     assert!(
         matches!(r.pairs[0].outcome, Outcome::Done),
         "sync-collection 404 propstat falsely blocked: {:?}",
@@ -1985,7 +2074,10 @@ async fn listing_failure_ignores_sync_404_propstat_and_absolute_collection_href(
         st.sync_collection = false;
         st.propfind_self_404_abs = true;
     }
-    let r = engine.execute(&go(true), &gate).await.expect("abs self 404");
+    let r = engine
+        .execute(&go(true), &gate)
+        .await
+        .expect("abs self 404");
     assert!(
         matches!(r.pairs[0].outcome, Outcome::Done),
         "absolute collection self 404 propstat falsely blocked: {:?}",
@@ -2009,7 +2101,10 @@ async fn a_missing_status_file_on_scheduled_run_is_not_recreated_empty() {
         .await
         .expect("run");
     assert!(
-        matches!(r.pairs[0].outcome, Outcome::Blocked(calg::engine::Block::BaseMissing)),
+        matches!(
+            r.pairs[0].outcome,
+            Outcome::Blocked(calg::engine::Block::BaseMissing)
+        ),
         "expected BaseMissing, got {:?}",
         r.pairs[0].outcome
     );

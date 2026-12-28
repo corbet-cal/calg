@@ -200,6 +200,21 @@ paths:
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
+  /api/pairs/{id}/resume:
+    post:
+      tags: [sync]
+      operationId: resumePair
+      summary: Preview resuming a single stopped pair (changes nothing)
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The preview of that single stopped pair.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Preview" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
   /api/pairs/{id}/review:
     post:
       tags: [sync]
@@ -471,6 +486,16 @@ components:
           type: [string, "null"]
           description: Why the pair is held or stopped.
         last_run_at: { type: [string, "null"], format: date-time }
+        held_events:
+          type: array
+          description: Server-scheduled edits held to avoid sending cancellation mail.
+          items:
+            type: object
+            required: [uid, title, reason]
+            properties:
+              uid: { type: string }
+              title: { type: string }
+              reason: { type: string }
     Preview:
       type: object
       required: [id, connection, intent, first_run, expires_at, pairs]
@@ -496,6 +521,8 @@ components:
         theirs_name: { type: string }
         held: { type: boolean, default: false }
         held_reason: { type: [string, "null"] }
+        blocked: { type: boolean, default: false }
+        stopped: { type: boolean, default: false }
         in: { $ref: "#/components/schemas/Counts" }
         out: { $ref: "#/components/schemas/Counts" }
         items:

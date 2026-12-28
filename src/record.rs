@@ -1002,15 +1002,27 @@ impl Record {
         Ok(())
     }
 
+    fn is_retryable(e: &tokio_postgres::Error) -> bool {
+        matches!(
+            e.code(),
+            Some(c)
+                if *c == SqlState::T_R_DEADLOCK_DETECTED
+                    || *c == SqlState::T_R_SERIALIZATION_FAILURE
+        )
+    }
+
     /// Keeps a new preview; expired ones and an older one of the same connection and kind go.
     pub async fn preview_put(&self, p: &PreviewRow) -> Res<()> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db_err)?;
-        tx.execute("DELETE FROM preview WHERE expires_at <= now()", &[])
-            .await
-            .map_err(db_err)?;
+        tx.query_opt(
+            "SELECT 1 FROM connection WHERE id = $1 FOR UPDATE",
+            &[&pid(p.connection)],
+        )
+        .await
+        .map_err(db_err)?;
         tx.execute(
-            "DELETE FROM preview WHERE connection = $1 AND intent = $2",
+            "DELETE FROM preview WHERE connection = $1 AND (intent = $2 OR expires_at <= now())",
             &[&pid(p.connection), &p.intent],
         )
         .await
@@ -1142,40 +1154,91 @@ impl Record {
     }
 
     /// Stops a connection, deletes all its previews, and stops its live/held pairs in one transaction.
-    /// Returns `true` when the connection was not already stopped.
+    /// Retries on deadlock or serialization failure. Returns `true` when the connection was not already stopped.
     pub async fn stop_connection(&self, id: &ConnectionId, by: &str) -> Res<bool> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db_err)?;
-        let row = tx
-            .query_opt(
-                "SELECT state FROM connection WHERE id = $1 FOR UPDATE",
-                &[&pid(*id)],
-            )
-            .await
-            .map_err(db_err)?;
-        if row.is_none() {
-            return Err(Refusal::not_found(format!("account {id}")));
+        let mut last_err = None;
+        for attempt in 0..10u64 {
+            let mut c = self.client().await?;
+            let tx = match c.transaction().await {
+                Ok(tx) => tx,
+                Err(e) if Self::is_retryable(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                Err(e) => return Err(db_err(e)),
+            };
+            let row = match tx
+                .query_opt(
+                    "SELECT state FROM connection WHERE id = $1 FOR UPDATE",
+                    &[&pid(*id)],
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if Self::is_retryable(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                Err(e) => return Err(db_err(e)),
+            };
+            if row.is_none() {
+                return Err(Refusal::not_found(format!("account {id}")));
+            }
+            if let Err(e) = tx
+                .execute("DELETE FROM preview WHERE connection = $1", &[&pid(*id)])
+                .await
+            {
+                if Self::is_retryable(&e) {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                return Err(db_err(e));
+            }
+            let n = match tx
+                .execute(
+                    "UPDATE connection SET state = 'stopped', state_at = now(), state_by = $2, reason = NULL \
+                     WHERE id = $1 AND state <> 'stopped'",
+                    &[&pid(*id), &by],
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(e) if Self::is_retryable(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                Err(e) => return Err(db_err(e)),
+            };
+            if let Err(e) = tx
+                .execute(
+                    "UPDATE pair SET state = 'stopped', reason = NULL \
+                     WHERE connection = $1 AND state IN ('live', 'held')",
+                    &[&pid(*id)],
+                )
+                .await
+            {
+                if Self::is_retryable(&e) {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                return Err(db_err(e));
+            }
+            match tx.commit().await {
+                Ok(()) => return Ok(n == 1),
+                Err(e) if Self::is_retryable(&e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * (attempt + 1))).await;
+                    continue;
+                }
+                Err(e) => return Err(db_err(e)),
+            }
         }
-        tx.execute("DELETE FROM preview WHERE connection = $1", &[&pid(*id)])
-            .await
-            .map_err(db_err)?;
-        let n = tx
-            .execute(
-                "UPDATE connection SET state = 'stopped', state_at = now(), state_by = $2, reason = NULL \
-                 WHERE id = $1 AND state <> 'stopped'",
-                &[&pid(*id), &by],
-            )
-            .await
-            .map_err(db_err)?;
-        tx.execute(
-            "UPDATE pair SET state = 'stopped', reason = NULL \
-             WHERE connection = $1 AND state IN ('live', 'held')",
-            &[&pid(*id)],
-        )
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(n == 1)
+        Err(db_err(last_err.expect("retryable error")))
     }
 
     /// Consumes a preview and activates its connection and pairs in one transaction under the connection lock.

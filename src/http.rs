@@ -190,6 +190,7 @@ pub fn router<E: Engine, W: Wiring>(app: App<E, W>) -> Router {
         .route("/api/stop", post(stop_all::<E, W>))
         .route("/api/pairs", post(create_pair::<E, W>))
         .route("/api/pairs/{id}", put(tick::<E, W>))
+        .route("/api/pairs/{id}/resume", post(resume_pair::<E, W>))
         .route("/api/pairs/{id}/review", post(review::<E, W>))
         .route("/api/previews/{id}/execute", post(execute::<E, W>))
         .route("/api/activity", get(activity::<E, W>))
@@ -396,6 +397,28 @@ async fn resume<E: Engine, W: Wiring>(
     Ok(Json(p).into_response())
 }
 
+async fn resume_pair<E: Engine, W: Wiring>(
+    State(app): State<Shared<E, W>>,
+    headers: HeaderMap,
+    Path(pid): Path<String>,
+) -> Result<Response, Problem> {
+    let s = gate(&app, &headers, true).await?;
+    let p: PairId = id(&pid)?;
+    let row = app.svc.record().pair(&p).await?;
+    if row.person != s.person {
+        return Err(problem(
+            "not-found",
+            Code::NotFound,
+            "no such calendar setup",
+        ));
+    }
+    let v = app
+        .svc
+        .confirm_view(Some(&s.person), &row.connection, Intent::Resume, Some(&p))
+        .await?;
+    Ok(Json(v).into_response())
+}
+
 async fn review<E: Engine, W: Wiring>(
     State(app): State<Shared<E, W>>,
     headers: HeaderMap,
@@ -462,7 +485,7 @@ async fn create_pair<E: Engine, W: Wiring>(
         .into_iter()
         .find(|t| t.url == row.theirs.value)
         .map(|t| t.id);
-    let mut r = Json(PairView::of(&row, theirs, None)).into_response();
+    let mut r = Json(PairView::of(&row, theirs, None, Vec::new())).into_response();
     *r.status_mut() = StatusCode::CREATED;
     Ok(r)
 }
@@ -495,7 +518,7 @@ async fn tick<E: Engine, W: Wiring>(
         .into_iter()
         .find(|t| t.url == row.theirs.value)
         .map(|t| t.id);
-    Ok(Json(PairView::of(&row, theirs, None)).into_response())
+    Ok(Json(PairView::of(&row, theirs, None, Vec::new())).into_response())
 }
 
 #[derive(Deserialize, Default)]

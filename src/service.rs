@@ -37,7 +37,9 @@ use crate::engine::{
 };
 use crate::push::{self, PushConfig, PushSource};
 use crate::record::{ConnRow, NewConnection, NewPair, PairRow, PreviewRow, Record};
-use crate::view::{CalView, ConnView, HoldRule, MeView, PairView, PreviewView, pair_preview};
+use crate::view::{
+    CalView, ConnView, HeldEventView, HoldRule, MeView, PairView, PreviewView, pair_preview,
+};
 
 /// A refusal, with the short name the API shows as the problem type and, for a changed plan, the new preview.
 #[derive(Debug, Clone)]
@@ -319,7 +321,7 @@ enum Mode {
 
 /// The percent half of the removal limit applies to a calendar that holds at least this many events: one removal
 /// in a calendar of five is not a mass removal.
-pub const PERCENT_FROM: usize = 20;
+pub use crate::engine::PERCENT_FROM;
 
 /// The run that is writing now, as an un-tick sees it.
 struct Writing {
@@ -374,70 +376,92 @@ impl Gate for RunGate {
     fn stop_flag(&self) -> Arc<AtomicBool> {
         self.writing.flag.clone()
     }
+    fn finish(&self, pair: Option<PairId>) {
+        let mut pairs = self.writing.pairs.lock().expect("lock");
+        if pairs.0 == pair {
+            pairs.0 = None;
+        }
+    }
     fn decide(&self, plan: &PairPlan) -> Decision {
         {
-            let mut pairs = self.writing.pairs.lock().expect("lock");
+            let pairs = self.writing.pairs.lock().expect("lock");
             if plan.pair.is_some_and(|p| pairs.1.contains(&p)) {
                 // never shown: a pair that is off does not become paused
                 return Decision::Hold("It was un-ticked.".into());
             }
+        }
+        let approve = |self_: &Self| -> Option<Decision> {
+            if let Some(prev) = &self_.approved {
+                let same = plan
+                    .pair
+                    .and_then(|p| prev.get(&p))
+                    .is_some_and(|before| shape(before) == shape(plan));
+                return Some(if same {
+                    Decision::Execute
+                } else {
+                    Decision::Hold("Something changed since you looked at the preview, so it waits for you to look again.".into())
+                });
+            }
+            None
+        };
+        let decision = match approve(self) {
+            Some(d) => d,
+            None => {
+                let removals = |flow: Flow| {
+                    plan.ops
+                        .iter()
+                        .filter(|o| o.op == Op::Remove && o.flow == flow)
+                        .count() as u32
+                };
+                // both directions: what a run takes away at the outside account is as final as what it takes away here
+                let sides = [
+                    (removals(Flow::In), plan.our_items, "on our server"),
+                    (
+                        removals(Flow::Out),
+                        plan.their_items,
+                        "in the outside account",
+                    ),
+                ];
+                let all = sides[0].0 + sides[1].0;
+                if all > 0 && plan.pair.is_some_and(|p| self.recheck.contains(&p)) {
+                    return Decision::Hold(format!(
+                        "This calendar was ticked again and would now remove events ({all}), so it waits for you to look."
+                    ));
+                }
+                let (max, percent) = self.limit;
+                for (removals, size, place) in sides {
+                    if removals > max {
+                        return Decision::Hold(format!(
+                            "This would remove {removals} events {place}, more than your limit of {max}, so it waits for you to look."
+                        ));
+                    }
+                    if crate::engine::needs_count(removals, self.limit) {
+                        let Some(size) = size else {
+                            return Decision::Fail(format!(
+                                "Could not count the events {place} to check your removal limit; will try again."
+                            ));
+                        };
+                        // the percent half applies to a calendar that is big enough for a percent to mean something
+                        if size >= PERCENT_FROM
+                            && u64::from(removals) * 100 > size as u64 * u64::from(percent)
+                        {
+                            return Decision::Hold(format!(
+                                "This would remove {removals} of {size} events {place}, more than your limit of {percent} %, so it waits for you to look."
+                            ));
+                        }
+                    }
+                }
+                Decision::Execute
+            }
+        };
+        if decision == Decision::Execute {
+            let mut pairs = self.writing.pairs.lock().expect("lock");
+            if plan.pair.is_some_and(|p| pairs.1.contains(&p)) {
+                return Decision::Hold("It was un-ticked.".into());
+            }
             pairs.0 = plan.pair;
         }
-        if let Some(prev) = &self.approved {
-            let same = plan
-                .pair
-                .and_then(|p| prev.get(&p))
-                .is_some_and(|before| shape(before) == shape(plan));
-            return if same {
-                Decision::Execute
-            } else {
-                Decision::Hold("Something changed since you looked at the preview, so it waits for you to look again.".into())
-            };
-        }
-        let removals = |flow: Flow| {
-            plan.ops
-                .iter()
-                .filter(|o| o.op == Op::Remove && o.flow == flow)
-                .count() as u32
-        };
-        // both directions: what a run takes away at the outside account is as final as what it takes away here
-        let sides = [
-            (removals(Flow::In), plan.our_items, "on our server"),
-            (
-                removals(Flow::Out),
-                plan.their_items,
-                "in the outside account",
-            ),
-        ];
-        let all = sides[0].0 + sides[1].0;
-        if all > 0 && plan.pair.is_some_and(|p| self.recheck.contains(&p)) {
-            return Decision::Hold(format!(
-                "This calendar was ticked again and would now remove events ({all}), so it waits for you to look."
-            ));
-        }
-        let (max, percent) = self.limit;
-        for (removals, size, place) in sides {
-            if removals > max {
-                return Decision::Hold(format!(
-                    "This would remove {removals} events {place}, more than your limit of {max}, so it waits for you to look."
-                ));
-            }
-            if removals > 0 && size.is_none() {
-                return Decision::Hold(format!(
-                    "Could not count the events {place} to check your removal limit, so nothing was removed and it waits for you to look."
-                ));
-            }
-            // the percent half applies to a calendar that is big enough for a percent to mean something
-            if let Some(size) = size
-                && size >= PERCENT_FROM
-                && u64::from(removals) * 100 > size as u64 * u64::from(percent)
-            {
-                return Decision::Hold(format!(
-                    "This would remove {removals} of {size} events {place}, more than your limit of {percent} %, so it waits for you to look."
-                ));
-            }
-        }
-        Decision::Execute
+        decision
     }
 }
 
@@ -585,6 +609,16 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             }
         }
         let by_conn: HashMap<_, _> = conns.iter().map(|c| (c.id, c.last_run_at)).collect();
+        let mut held_by_pair: HashMap<PairId, Vec<HeldEventView>> = HashMap::new();
+        for row in rec.open_held_events(person).await? {
+            if let Some(pid) = row.pair {
+                held_by_pair.entry(pid).or_default().push(HeldEventView {
+                    uid: row.uid,
+                    title: row.title,
+                    reason: row.detail,
+                });
+            }
+        }
         let pairs = rec
             .pairs(person)
             .await?
@@ -596,7 +630,8 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 let last = (p.state == PairState::Live)
                     .then(|| by_conn.get(&p.connection).copied().flatten())
                     .flatten();
-                PairView::of(p, theirs, last)
+                let held_events = held_by_pair.remove(&p.id).unwrap_or_default();
+                PairView::of(p, theirs, last, held_events)
             })
             .collect();
         let (max_removals, max_percent) = rec.limit(person).await?;
@@ -684,6 +719,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_of(
         &self,
         conn: &ConnRow,
@@ -692,6 +728,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         winner: Winner,
         expect_base: bool,
         allow_empty: bool,
+        limit: Option<(u32, u32)>,
     ) -> Run {
         Run {
             connection: conn.id,
@@ -708,6 +745,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .collect(),
             winner,
             allow_empty,
+            limit,
         }
     }
 
@@ -748,24 +786,38 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 })
                 .collect(),
             (Intent::Resume, ConnectionState::Live) => {
-                // a live connection has pairs that wait: held, stopped (a lost status file) or ticked since
-                let waiting: Vec<_> = all
-                    .into_iter()
-                    .filter(|p| {
-                        p.direction == Direction::Both
-                            && matches!(
-                                p.state,
-                                PairState::Held | PairState::Stopped | PairState::Proposed
-                            )
-                    })
-                    .collect();
-                if waiting.is_empty() {
-                    return Err(Refusal::conflict(
-                        "Nothing is waiting: this account is on and none of its calendars is paused or stopped.",
-                    )
-                    .into());
+                if let Some(id) = only {
+                    let p = all
+                        .into_iter()
+                        .find(|p| p.id == *id)
+                        .ok_or_else(|| Refusal::not_found(format!("calendar setup {id}")))?;
+                    if p.direction != Direction::Both || p.state != PairState::Stopped {
+                        return Err(Refusal::conflict(
+                            "Only a stopped calendar can be switched on again here.",
+                        )
+                        .into());
+                    }
+                    vec![p]
+                } else {
+                    // a live connection has pairs that wait: held, stopped (a lost status file) or ticked since
+                    let waiting: Vec<_> = all
+                        .into_iter()
+                        .filter(|p| {
+                            p.direction == Direction::Both
+                                && matches!(
+                                    p.state,
+                                    PairState::Held | PairState::Stopped | PairState::Proposed
+                                )
+                        })
+                        .collect();
+                    if waiting.is_empty() {
+                        return Err(Refusal::conflict(
+                            "Nothing is waiting: this account is on and none of its calendars is paused or stopped.",
+                        )
+                        .into());
+                    }
+                    waiting
                 }
-                waiting
             }
             (Intent::Resume, ConnectionState::Proposed) => {
                 return Err(Refusal::conflict(
@@ -800,7 +852,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let conn = self.owned(scope, connection).await?;
         let pairs = self.selection(&conn, intent, only).await?;
         let endpoints = self.endpoints_of(&conn).await?;
-        let run = self.run_of(&conn, endpoints, &pairs, Winner::Ours, true, true);
+        let run = self.run_of(&conn, endpoints, &pairs, Winner::Ours, true, true, None);
         let plans = if pairs.is_empty() {
             Vec::new()
         } else {
@@ -846,11 +898,18 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         for p in pairs {
             let plan = prev.plans.iter().find(|x| x.pair == Some(p.id));
             let ops = plan.map(|x| x.ops.as_slice()).unwrap_or(&[]);
+            let blocked_kind = plan.and_then(|x| x.blocked.as_ref());
+            let blocked = matches!(
+                blocked_kind,
+                Some(Block::Incomplete(_) | Block::Gone(_) | Block::Failed(_))
+            );
+            let stopped = p.state == PairState::Stopped
+                || matches!(blocked_kind, Some(Block::Gone(_) | Block::BaseMissing));
             let held = p
                 .reason
                 .clone()
-                .filter(|_| p.state == PairState::Held)
-                .or_else(|| match plan.and_then(|x| x.blocked.clone()) {
+                .filter(|_| matches!(p.state, PairState::Held | PairState::Stopped))
+                .or_else(|| match blocked_kind.cloned() {
                     Some(Block::Emptied(m))
                     | Some(Block::Gone(m))
                     | Some(Block::Incomplete(m))
@@ -860,7 +919,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     }
                     None => None,
                 });
-            out.push(pair_preview(p, ops, held));
+            out.push(pair_preview(p, ops, held, blocked, stopped));
         }
         PreviewView {
             id: prev.id,
@@ -932,10 +991,20 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             return Err(Refusal::not_found(format!("preview {preview}")).into());
         }
         if prev.first_run && winner.is_none() {
-            return Err(Refusal::invalid(
-                "This is the first time: say which side is kept when the same event differs (ours or theirs).",
-            )
-            .into());
+            let is_first = prev.intent == Intent::Confirm
+                || self
+                    .inner
+                    .rec
+                    .connection(&prev.connection)
+                    .await
+                    .ok()
+                    .is_some_and(|c| c.last_run_at.is_none());
+            let msg = if is_first {
+                "This is the first time: say which side is kept when the same event differs (ours or theirs)."
+            } else {
+                "Changed on both sides: say which version should be kept (ours or theirs)."
+            };
+            return Err(Refusal::invalid(msg).into());
         }
         let winner = winner.unwrap_or(Winner::Ours);
         let ctl = self.ctl(&prev.connection);
@@ -966,7 +1035,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         let endpoints = self.endpoints_of(&conn).await?;
 
         // a fresh plan must equal the previewed one (nothing is written before this)
-        let fresh_run = self.run_of(&conn, endpoints.clone(), &pairs, winner, false, true);
+        let fresh_run = self.run_of(&conn, endpoints.clone(), &pairs, winner, false, true, None);
         let fresh = if pairs.is_empty() {
             Vec::new()
         } else {
@@ -981,18 +1050,19 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 fresh
                     .iter()
                     .find(|b| b.pair == a.pair)
-                    .is_some_and(|b| shape(a) == shape(b))
+                    .is_some_and(|b| shape(a) == shape(b) && a.blocked == b.blocked)
             });
         if !same {
             self.inner.rec.preview_delete(preview).await?;
             drop(_turn);
+            let only = ids.first().filter(|_| {
+                prev.intent == Intent::Review
+                    || (prev.intent == Intent::Resume
+                        && conn.state == ConnectionState::Live
+                        && ids.len() == 1)
+            });
             let (np, np_pairs) = self
-                .make_preview(
-                    scope,
-                    &prev.connection,
-                    prev.intent,
-                    ids.first().filter(|_| prev.intent == Intent::Review),
-                )
+                .make_preview(scope, &prev.connection, prev.intent, only)
                 .await?;
             let mut e = SvcError::named(
                 Refusal::conflict(
@@ -1002,6 +1072,11 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             );
             e.preview = Some(Box::new(Self::view(&np, &np_pairs)));
             return Err(e);
+        }
+        for plan in &fresh {
+            if let Some(Block::Incomplete(m) | Block::Gone(m) | Block::Failed(m)) = &plan.blocked {
+                return Err(Refusal::conflict(m.clone()).into());
+            }
         }
 
         // the person said yes: the states follow, then the run. Planning took a while, so a Stop may have
@@ -1019,6 +1094,17 @@ impl<E: Engine, W: Wiring> Service<E, W> {
         else {
             return Err(Self::changed_since_preview());
         };
+        if flag.load(Ordering::SeqCst) {
+            // Stop won right after activation: stop again before emitting "is live"
+            if self.inner.rec.stop_connection(&conn.id, &by).await? {
+                self.note(
+                    &conn.person,
+                    NewAct::state(conn.id, None, format!("{} is stopped", conn.login)),
+                )
+                .await?;
+            }
+            return Err(Self::changed_since_preview());
+        }
         if conn_went_live {
             self.note(
                 &conn.person,
@@ -1035,12 +1121,18 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 .await?;
             }
         }
-        if flag.load(Ordering::SeqCst) {
+        if flag.load(Ordering::SeqCst)
+            || self.inner.rec.connection(&conn.id).await?.state != ConnectionState::Live
+        {
             // the Stop may have fallen between the first look and the changes above: it wins
-            self.inner.rec.stop_connection(&conn.id, &by).await?;
-            return Err(Self::changed_since_preview());
-        }
-        if self.inner.rec.connection(&conn.id).await?.state != ConnectionState::Live {
+            let stopped = self.inner.rec.stop_connection(&conn.id, &by).await?;
+            if stopped || conn_went_live {
+                self.note(
+                    &conn.person,
+                    NewAct::state(conn.id, None, format!("{} is stopped", conn.login)),
+                )
+                .await?;
+            }
             return Err(Self::changed_since_preview());
         }
         let result = self
@@ -1185,6 +1277,7 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             winner,
             matches!(mode, Mode::Scheduled),
             matches!(mode, Mode::Approved(..)),
+            matches!(mode, Mode::Scheduled).then_some(limit),
         );
         let result = self.inner.engine.execute(&run, &gate).await;
         *ctl.writing.lock().expect("lock") = None;
@@ -1344,6 +1437,14 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     self.pair_waits(conn, pair, PairState::Stopped, why).await?;
                 }
                 Block::Failed(text) => {
+                    if !pr.done.is_empty() {
+                        if !pair.has_base {
+                            rec.set_pair_has_base(&pair.id, true).await?;
+                        }
+                        if !pair.ours_created {
+                            rec.set_calendar_created(&pair.ours).await?;
+                        }
+                    }
                     run_error = Some(text.clone());
                     let new = NewAct {
                         connection: conn.id,
@@ -1445,6 +1546,18 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                 self.publish(std::slice::from_ref(&row)).await;
             }
             rows.push(row);
+        }
+        if matches!(pr.outcome, Outcome::Done) && !pr.skipped {
+            let keep_uids: Vec<String> = pr
+                .done
+                .iter()
+                .filter(|d| d.error.is_some())
+                .map(|d| d.planned.uid.clone())
+                .collect();
+            let resolved = rec.resolve_held_events(&pair.id, &keep_uids).await?;
+            if !resolved.is_empty() {
+                self.publish(&resolved).await;
+            }
         }
         if bulk {
             let total = counts.add + counts.change + counts.remove;
@@ -1964,9 +2077,17 @@ impl<E: Engine, W: Wiring> Service<E, W> {
                     return;
                 }
                 // a Stop kicks too, and ends the task at once
-                let live = matches!(self.inner.rec.connection(&id).await, Ok(c) if c.state == ConnectionState::Live);
-                if !live || tokio::time::Instant::now() >= hold {
-                    break;
+                match self.inner.rec.connection(&id).await {
+                    Ok(c) if c.state == ConnectionState::Live => {
+                        if tokio::time::Instant::now() >= hold {
+                            break;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(e) if e.code == cal::convention::agent::Code::NotFound => break,
+                    Err(_) => {
+                        // transient database error: keep waiting until the timer retries
+                    }
                 }
             }
             if self.inner.shutdown.load(Ordering::SeqCst) {
@@ -1974,7 +2095,14 @@ impl<E: Engine, W: Wiring> Service<E, W> {
             }
             match self.inner.rec.connection(&id).await {
                 Ok(c) if c.state == ConnectionState::Live => {}
-                _ => return,
+                Ok(_) => return,
+                Err(e) if e.code == cal::convention::agent::Code::NotFound => return,
+                Err(_) => {
+                    failures += 1;
+                    wait = (self.inner.settings.interval * failures.min(6))
+                        .min(Duration::from_secs(3600));
+                    continue;
+                }
             }
             runs += 1;
             if runs.is_multiple_of(self.inner.settings.rediscover_every) {
